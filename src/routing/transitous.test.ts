@@ -175,7 +175,7 @@ describe("Transitous adapter (recorded responses)", () => {
       const { fetchFn, calls } = recordedFetch(planArriveBy);
       const engine = transitousEngine({ fetch: fetchFn });
 
-      await engine.transitItineraryArrivingBy(parking, destination, new Date("2026-12-01T09:00:00+01:00"));
+      await engine.transitItinerariesArrivingBy(parking, destination, new Date("2026-12-01T09:00:00+01:00"));
 
       const url = calls[0]!;
       expect(url.pathname).toBe("/api/v6/plan");
@@ -188,19 +188,27 @@ describe("Transitous adapter (recorded responses)", () => {
       expect(url.searchParams.get("maxPostTransitTime")).toBe("2700");
     });
 
-    it("takes the itinerary that leaves latest and lists its walks and rides", async () => {
-      // The recording offers five itineraries; the 08:13 one (local time) leaves last and still arrives by 09:00.
+    it("gives every itinerary offered, each with its walks and rides", async () => {
       const { fetchFn } = recordedFetch(planArriveBy);
       const engine = transitousEngine({ fetch: fetchFn });
 
-      const itinerary = await engine.transitItineraryArrivingBy(parking, destination, new Date("2026-12-01T09:00:00+01:00"));
+      const itineraries = await engine.transitItinerariesArrivingBy(parking, destination, new Date("2026-12-01T09:00:00+01:00"));
 
+      // The recording offers five, leaving between 07:24 and 08:13 local time.
+      expect(itineraries.map((it) => it.departAt.toISOString())).toEqual([
+        "2026-12-01T06:24:00.000Z",
+        "2026-12-01T06:54:00.000Z",
+        "2026-12-01T06:27:00.000Z",
+        "2026-12-01T07:07:00.000Z",
+        "2026-12-01T07:13:00.000Z",
+      ]);
+      const itinerary = itineraries[4];
       expect(itinerary).toMatchObject({
         departAt: new Date("2026-12-01T07:13:00Z"),
         arriveAt: new Date("2026-12-01T07:56:00Z"),
         transfers: 2,
       });
-      expect(itinerary!.legs.map(({ path, ...leg }) => leg)).toEqual([
+      expect(itinerary!.legs.map(({ path, from, to, ...leg }) => leg)).toEqual([
         {
           mode: "walk",
           fromName: null,
@@ -272,13 +280,28 @@ describe("Transitous adapter (recorded responses)", () => {
       ]);
     });
 
+    it("places each leg's ends, a ride's at the stops where it boards and alights", async () => {
+      const { fetchFn } = recordedFetch(planArriveBy);
+      const engine = transitousEngine({ fetch: fetchFn });
+
+      const itineraries = await engine.transitItinerariesArrivingBy(parking, destination, new Date("2026-12-01T09:00:00+01:00"));
+
+      // The X43 boards at Major - Onze de Setembre and alights at Pl Reina Maria Cristina, as recorded.
+      const x43 = itineraries[4]!.legs[3]!;
+      expect(x43.from).toEqual({ lat: 41.37444299999999, lng: 2.046264 });
+      expect(x43.to).toEqual({ lat: 41.38783299999999, lng: 2.125799 });
+      // The first walk starts at the parking as asked, the last ends at the Destination.
+      expect(itineraries[4]!.legs[0]!.from).toEqual(parking);
+      expect(itineraries[4]!.legs.at(-1)!.to).toEqual(destination);
+    });
+
     it("draws each leg from where it starts to where it ends", async () => {
       const { fetchFn } = recordedFetch(planArriveBy);
       const engine = transitousEngine({ fetch: fetchFn });
 
-      const itinerary = await engine.transitItineraryArrivingBy(parking, destination, new Date("2026-12-01T09:00:00+01:00"));
+      const itineraries = await engine.transitItinerariesArrivingBy(parking, destination, new Date("2026-12-01T09:00:00+01:00"));
 
-      const legs = itinerary!.legs;
+      const legs = itineraries[4]!.legs;
       // The recorded geometry has 5, 9, 107, 82, 2, 66 and 50 points.
       expect(legs.map((leg) => leg.path.length)).toEqual([5, 9, 107, 82, 2, 66, 50]);
       // The first walk starts by the parking, the last ends by the Destination (snapped to the street).
@@ -292,44 +315,48 @@ describe("Transitous adapter (recorded responses)", () => {
       const { fetchFn } = recordedFetch(planWalk);
       const engine = transitousEngine({ fetch: fetchFn });
 
-      const itinerary = await engine.transitItineraryArrivingBy(
+      const itineraries = await engine.transitItinerariesArrivingBy(
         { lat: 41.3876, lng: 2.1712 },
         destination,
         new Date("2026-12-01T09:00:00+01:00"),
       );
 
+      expect(itineraries).toHaveLength(1);
+      const itinerary = itineraries[0];
       expect(itinerary).toMatchObject({ transfers: 0, departAt: new Date("2026-12-01T07:57:00Z") });
       expect(itinerary!.legs).toHaveLength(1);
       expect(itinerary!.legs[0]).toMatchObject({ mode: "walk", fromName: null, toName: null, distanceM: 159 });
       expect(itinerary!.legs[0]!.path).toHaveLength(34);
     });
 
-    it("reports no itinerary as null", async () => {
+    it("reports no itinerary as none", async () => {
       const { fetchFn } = recordedFetch(planNone);
       const engine = transitousEngine({ fetch: fetchFn });
 
       // Out at sea: neither transit nor walking reaches the Destination.
-      const itinerary = await engine.transitItineraryArrivingBy(
+      const itineraries = await engine.transitItinerariesArrivingBy(
         { lat: 40.5, lng: 5.0 },
         destination,
         new Date("2026-12-01T09:00:00+01:00"),
       );
 
-      expect(itinerary).toBeNull();
+      expect(itineraries).toEqual([]);
     });
 
-    it("asks for an itinerary from the Destination back to the parking leaving at the given time, and takes the one that arrives first", async () => {
+    it("asks for itineraries from the Destination back to the parking, leaving at the given time", async () => {
       const { fetchFn, calls } = recordedFetch(planLeaveAt);
       const engine = transitousEngine({ fetch: fetchFn });
 
-      const itinerary = await engine.transitItineraryLeavingAt(destination, parking, new Date("2026-12-01T18:00:00+01:00"));
+      const itineraries = await engine.transitItinerariesLeavingAt(destination, parking, new Date("2026-12-01T18:00:00+01:00"));
 
       const url = calls[0]!;
       expect(url.searchParams.get("fromPlace")).toBe("41.387,2.17");
       expect(url.searchParams.get("toPlace")).toBe("41.383003,2.04792");
       expect(url.searchParams.get("arriveBy")).toBe("false");
       expect(url.searchParams.get("time")).toBe("2026-12-01T17:00:00.000Z");
-      // Of the eight recorded itineraries, the first to leave also arrives first, at 18:44 local time.
+      // Eight recorded itineraries; the first leaves at 18:00 local time and arrives at 18:44.
+      expect(itineraries).toHaveLength(8);
+      const itinerary = itineraries[0];
       expect(itinerary).toMatchObject({
         departAt: new Date("2026-12-01T17:00:00Z"),
         arriveAt: new Date("2026-12-01T17:44:00Z"),

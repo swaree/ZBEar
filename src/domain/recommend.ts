@@ -1,5 +1,6 @@
 import type { RoutingEngine, TrafficDrive, TransitDuration } from "../routing/RoutingEngine";
 import { distanceM } from "./geo";
+import { changesOnlyInside, earliestArriving, latestLeaving } from "./itineraries";
 import { DEFAULT_TIME_TO_FIND_SPACE_S, judgeParking } from "./parking";
 import type { Baseline, DirectDrive, Option, OptionReturnLeg, ParkingCandidate, Recommendation, Remark, TripRequest } from "./types";
 import {
@@ -144,22 +145,31 @@ export async function recommend(
   );
 
   const label = trip.vehicleLabel ?? "none";
-  const options: Option[] = [];
-  for (const { candidate, transitThere, driveThere, back } of trafficPass) {
-    if (!driveThere) continue;
+  /**
+   * An Option from its drives with traffic and its transit there (and back, with a return), each timed
+   * by the transit: null when a drive would then be inside a ZBE while it bars the car.
+   */
+  const optionOf = (
+    candidate: RoutedCandidate,
+    driveThere: TrafficDrive,
+    transitThere: TransitDuration,
+    back: { transit: TransitDuration; drive: TrafficDrive } | null,
+    itineraries?: Option["itineraries"],
+  ): Option | null => {
     const outboundS = driveThere.durationS + candidate.timeToFindSpaceS + transitThere.durationS;
     const leaveOriginAt = atArrival - outboundS * 1000;
-    if (isDriveIllegal(timed(driveThere, leaveOriginAt), datasets.zbes, label)) continue;
+    if (isDriveIllegal(timed(driveThere, leaveOriginAt), datasets.zbes, label)) return null;
     let returnLeg: OptionReturnLeg | null = null;
-    if (back) {
-      if (!back.drive || isDriveIllegal(timed(back.drive, back.departAt.getTime()), datasets.zbes, label)) continue;
+    if (back && leaveDestinationAt) {
+      const driveFromParkingAt = leaveDestinationAt.getTime() + back.transit.durationS * 1000;
+      if (isDriveIllegal(timed(back.drive, driveFromParkingAt), datasets.zbes, label)) return null;
       returnLeg = {
         transitS: back.transit.durationS,
         transfers: back.transit.transfers,
         driveS: back.drive.durationS,
         drivePath: pathOf(back.drive),
-        driveFromParkingAt: back.departAt,
-        arriveOriginAt: new Date(back.departAt.getTime() + back.drive.durationS * 1000),
+        driveFromParkingAt: new Date(driveFromParkingAt),
+        arriveOriginAt: new Date(driveFromParkingAt + back.drive.durationS * 1000),
       };
     }
     const doorToDoorS = outboundS + (returnLeg ? returnLeg.transitS + returnLeg.driveS : 0);
@@ -167,7 +177,7 @@ export async function recommend(
     // With no return, the car stays at least until the traveller reaches the Destination.
     const driveAwayAt = returnLeg ? returnLeg.driveFromParkingAt.getTime() : atArrival;
     const parking = judgeParking(candidate, { from: arriveParkingAt, until: driveAwayAt, openEnded: !returnLeg });
-    options.push({
+    return {
       candidate,
       driveS: driveThere.durationS,
       drivePath: pathOf(driveThere),
@@ -181,11 +191,66 @@ export async function recommend(
       returnLeg,
       parkingConflicts: parking.conflicts,
       remarks: parking.remarks,
-    });
+      ...(itineraries && { itineraries }),
+    };
+  };
+
+  const ranked: RankedOption[] = [];
+  for (const { candidate, transitThere, driveThere, back } of trafficPass) {
+    if (!driveThere || (back && !back.drive)) continue;
+    const option = optionOf(candidate, driveThere, transitThere, back && { transit: back.transit, drive: back.drive! });
+    if (option) ranked.push({ option, candidate, driveThere, driveBack: back?.drive ?? null });
+  }
+  ranked.sort((x, y) => byRank(x.option, y.option));
+
+  /**
+   * The best Options whose transit boards and alights every line inside the Metropolitan Fare Area, there
+   * and back, each timed by the itineraries that do. Each check takes full itineraries, so the Options
+   * are checked best first, only until no unchecked one could still make the five.
+   */
+  async function changingOnlyInside(area: MultiPolygon): Promise<Option[]> {
+    const accept = changesOnlyInside(area);
+    const check = async ({ option, candidate, driveThere, driveBack }: RankedOption): Promise<Option | null> => {
+      const parking = candidate.location;
+      const [allThere, allBack] = await Promise.all([
+        engine.transitItinerariesArrivingBy(parking, trip.destination, trip.arriveBy),
+        leaveDestinationAt && option.returnLeg
+          ? engine.transitItinerariesLeavingAt(trip.destination, parking, leaveDestinationAt)
+          : null,
+      ]);
+      const there = latestLeaving(allThere, accept);
+      const back = allBack && earliestArriving(allBack, accept);
+      if (!there || (allBack && !back)) return null;
+      return optionOf(
+        candidate,
+        driveThere,
+        { durationS: (atArrival - there.departAt.getTime()) / 1000, transfers: there.transfers },
+        back && leaveDestinationAt && driveBack
+          ? {
+              transit: { durationS: (back.arriveAt.getTime() - leaveDestinationAt.getTime()) / 1000, transfers: back.transfers },
+              drive: driveBack,
+            }
+          : null,
+        { there, back },
+      );
+    };
+    const kept: Option[] = [];
+    // One Option at a time: Transitous turns away a burst of itinerary requests (HTTP 429).
+    for (let i = 0; i < ranked.length; i++) {
+      const option = await check(ranked[i]!);
+      if (option) kept.push(option);
+      kept.sort(byRank);
+      // An itinerary that changes lines only inside the area is rarely quicker than the quickest of all,
+      // so an unchecked Option ranked below the fifth kept one is taken not to beat it.
+      const fifth = kept[MAX_OPTIONS - 1];
+      const firstUnchecked = ranked[i + 1]?.option;
+      if (fifth && (!firstUnchecked || byRank(fifth, firstUnchecked) <= 0)) break;
+    }
+    return kept.slice(0, MAX_OPTIONS);
   }
 
-  // Two tiers: Options whose Parking Conditions conflict with the stay go below all the others.
-  options.sort((x, y) => tierOf(x) - tierOf(y) || x.doorToDoorS - y.doorToDoorS);
+  const options = fareArea ? await changingOnlyInside(fareArea) : ranked.slice(0, MAX_OPTIONS).map((r) => r.option);
+
   const [directDriveThere, directDriveBack] = await directDrives;
   const directDrive = directDriveOf(
     trip,
@@ -194,10 +259,21 @@ export async function recommend(
     datasets.zbes,
     baseline,
   );
-  return { options: options.slice(0, MAX_OPTIONS), directDrive, baseline };
+  return { options, directDrive, baseline };
 }
 
 const tierOf = (option: Option) => (option.parkingConflicts.length > 0 ? 1 : 0);
+
+/** Two tiers: Options whose Parking Conditions conflict with the stay go below all the others. */
+const byRank = (x: Option, y: Option) => tierOf(x) - tierOf(y) || x.doorToDoorS - y.doorToDoorS;
+
+/** An Option ranked by its durations, with the drives it was timed by, for checking it against its itineraries. */
+interface RankedOption {
+  option: Option;
+  candidate: RoutedCandidate;
+  driveThere: TrafficDrive;
+  driveBack: TrafficDrive | null;
+}
 
 /** Parking at the Destination is unknown, so Direct Drive takes as long to find a space as on the street. */
 const DIRECT_DRIVE_TIME_TO_FIND_SPACE_S = DEFAULT_TIME_TO_FIND_SPACE_S.street;

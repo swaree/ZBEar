@@ -1,3 +1,4 @@
+import type { TransitItinerary } from "../routing/RoutingEngine";
 import type { EnvironmentalLabel, MultiPolygon } from "./zbe";
 
 export interface LatLng {
@@ -112,6 +113,11 @@ export interface Option {
   parkingConflicts: ParkingConflict[];
   /** Notable facts about the Option that the score leaves out. */
   remarks: Remark[];
+  /**
+   * The itineraries the Option was timed and checked by, when its Trip is limited to the Metropolitan
+   * Fare Area: they board and alight every line inside it. Absent otherwise.
+   */
+  itineraries?: { there: TransitItinerary; back: TransitItinerary | null };
 }
 
 /** The Parking Conditions that can conflict with a stay, and so leave an Option unverified while unknown. */

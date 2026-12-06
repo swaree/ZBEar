@@ -31,6 +31,8 @@ function ride(line: string, departAt: string, arriveAt: string): TransitItinerar
         stopsBetween: 3,
         fromName: "Here",
         toName: "There",
+        from: parking.location,
+        to: destination,
         departAt: new Date(departAt),
         arriveAt: new Date(arriveAt),
         path: [],
@@ -40,32 +42,34 @@ function ride(line: string, departAt: string, arriveAt: string): TransitItinerar
 }
 
 describe("detailOption", () => {
-  it("gives an Option's transit steps to the Destination", async () => {
-    const steps = ride("R4", "2026-12-01T08:20:00+01:00", "2026-12-01T08:50:00+01:00");
+  it("gives an Option's transit steps to the Destination: of the itineraries offered, the one that leaves latest", async () => {
+    const early = ride("R4", "2026-12-01T08:05:00+01:00", "2026-12-01T08:40:00+01:00");
+    const latest = ride("R4", "2026-12-01T08:20:00+01:00", "2026-12-01T08:50:00+01:00");
     // The fake engine throws when asked about any other place or time.
     const engine = fakeRoutingEngine({
       origin,
       destination,
       arriveBy,
-      itineraryToDestination: [[parking.location, steps]],
+      itinerariesToDestination: [[parking.location, [early, latest]]],
     });
 
     const details = await detailOption({ origin, destination, arriveBy }, { candidate: parking }, engine);
 
-    expect(details).toEqual({ transitThere: steps, transitBack: null });
+    expect(details).toEqual({ transitThere: latest, transitBack: null });
   });
 
-  it("with a return, also gives the transit steps back to the parking, leaving when the stay ends", async () => {
+  it("with a return, also gives the transit steps back to the parking, leaving when the stay ends: the one that arrives first", async () => {
     const there = ride("R4", "2026-12-01T08:20:00+01:00", "2026-12-01T08:50:00+01:00");
-    const back = ride("R4", "2026-12-01T11:35:00+01:00", "2026-12-01T12:05:00+01:00");
+    const slowBack = ride("R4", "2026-12-01T11:35:00+01:00", "2026-12-01T12:15:00+01:00");
+    const back = ride("R4", "2026-12-01T11:40:00+01:00", "2026-12-01T12:05:00+01:00");
     const engine = fakeRoutingEngine({
       origin,
       destination,
       arriveBy,
       // Staying 2h30 from the 09:00 arrival.
       leaveDestinationAt: new Date("2026-12-01T11:30:00+01:00"),
-      itineraryToDestination: [[parking.location, there]],
-      itineraryFromDestination: [[parking.location, back]],
+      itinerariesToDestination: [[parking.location, [there]]],
+      itinerariesFromDestination: [[parking.location, [slowBack, back]]],
     });
 
     const details = await detailOption(
@@ -75,5 +79,19 @@ describe("detailOption", () => {
     );
 
     expect(details).toEqual({ transitThere: there, transitBack: back });
+  });
+
+  it("gives the itineraries an Option was checked with, asking for none", async () => {
+    const there = ride("R4", "2026-12-01T08:20:00+01:00", "2026-12-01T08:50:00+01:00");
+    const engine = fakeRoutingEngine({ origin, destination, arriveBy });
+
+    const details = await detailOption(
+      { origin, destination, arriveBy },
+      { candidate: parking, itineraries: { there, back: null } },
+      engine,
+    );
+
+    expect(details).toEqual({ transitThere: there, transitBack: null });
+    expect(engine.itineraryCallsFor(parking.location)).toBe(0);
   });
 });

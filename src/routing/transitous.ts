@@ -15,8 +15,8 @@ export function transitousEngine(
   | "transitOneToMany"
   | "driveFreeFlowOneToMany"
   | "driveFreeFlowManyToOne"
-  | "transitItineraryArrivingBy"
-  | "transitItineraryLeavingAt"
+  | "transitItinerariesArrivingBy"
+  | "transitItinerariesLeavingAt"
 > {
   const fetchFn = opts.fetch ?? ((...args) => fetch(...args));
 
@@ -61,8 +61,8 @@ export function transitousEngine(
     return body.map((d) => d.duration ?? null);
   }
 
-  /** The transit itinerary from `from` to `to` (MOTIS plan endpoint): arriving by `time`, or leaving at it. */
-  async function itinerary(from: LatLng, to: LatLng, time: Date, arriveBy: boolean) {
+  /** The transit itineraries from `from` to `to` (MOTIS plan endpoint): arriving by `time`, or leaving at it. */
+  async function itineraries(from: LatLng, to: LatLng, time: Date, arriveBy: boolean) {
     const body = await get<PlanResponse>("/api/v6/plan", {
       fromPlace: place(from),
       toPlace: place(to),
@@ -72,15 +72,12 @@ export function transitousEngine(
       maxPostTransitTime: String(MAX_WALK_TO_TRANSIT_S),
     });
     // Walking straight there is reported apart from the transit itineraries, and can be the one to take.
-    const all = [...body.direct, ...body.itineraries];
-    const better = arriveBy ? leavesLater : arrivesSooner;
-    const best = all.reduce<PlanItinerary | null>((a, b) => (!a || better(b, a) ? b : a), null);
-    return best && transitItinerary(best);
+    return [...body.direct, ...body.itineraries].map(transitItinerary);
   }
 
   return {
-    transitItineraryArrivingBy: (from, to, arriveBy) => itinerary(from, to, arriveBy, true),
-    transitItineraryLeavingAt: (from, to, leaveAt) => itinerary(from, to, leaveAt, false),
+    transitItinerariesArrivingBy: (from, to, arriveBy) => itineraries(from, to, arriveBy, true),
+    transitItinerariesLeavingAt: (from, to, leaveAt) => itineraries(from, to, leaveAt, false),
     transitManyToOne: (many, one, arriveBy) => transit(one, many, arriveBy, true),
     transitOneToMany: (one, many, leaveAt) => transit(one, many, leaveAt, false),
     driveFreeFlowOneToMany: (one, many) => drive(one, many, false),
@@ -142,18 +139,6 @@ interface PlanLeg {
   legGeometry: { points: string; precision: number };
 }
 
-/** Arriving by a time, `a` leaves later than `b`, or as late with fewer transfers. */
-function leavesLater(a: PlanItinerary, b: PlanItinerary): boolean {
-  const byStart = Date.parse(a.startTime) - Date.parse(b.startTime);
-  return byStart > 0 || (byStart === 0 && a.transfers < b.transfers);
-}
-
-/** Leaving at a time, `a` arrives sooner than `b`, or as soon with fewer transfers. */
-function arrivesSooner(a: PlanItinerary, b: PlanItinerary): boolean {
-  const byEnd = Date.parse(a.endTime) - Date.parse(b.endTime);
-  return byEnd < 0 || (byEnd === 0 && a.transfers < b.transfers);
-}
-
 function transitItinerary(itinerary: PlanItinerary): TransitItinerary {
   return {
     departAt: new Date(itinerary.startTime),
@@ -167,6 +152,8 @@ function transitLeg(leg: PlanLeg): TransitLeg {
   const common = {
     fromName: placeName(leg.from),
     toName: placeName(leg.to),
+    from: { lat: leg.from.lat, lng: leg.from.lon },
+    to: { lat: leg.to.lat, lng: leg.to.lon },
     departAt: new Date(leg.startTime),
     arriveAt: new Date(leg.endTime),
     path: decodePolyline(leg.legGeometry.points, leg.legGeometry.precision),

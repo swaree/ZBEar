@@ -1,4 +1,5 @@
 import type { RoutingEngine, TransitItinerary } from "../routing/RoutingEngine";
+import { earliestArriving, latestLeaving } from "./itineraries";
 import { returnStartsAt } from "./recommend";
 import type { Option, TripRequest } from "./types";
 
@@ -11,19 +12,21 @@ export interface OptionDetails {
 }
 
 /**
- * Fetches an Option's details. Each takes full itineraries, far heavier than the durations it was
- * ranked by, so this is only for the Options shown.
+ * An Option's details: the itineraries it was checked with, when it has them, or else fetched now. Each
+ * fetch takes full itineraries, far heavier than the durations it was ranked by, so this is only for the
+ * Options shown.
  */
 export async function detailOption(
   trip: TripRequest,
-  option: Pick<Option, "candidate">,
+  option: Pick<Option, "candidate" | "itineraries">,
   engine: RoutingEngine,
 ): Promise<OptionDetails> {
+  if (option.itineraries) return { transitThere: option.itineraries.there, transitBack: option.itineraries.back };
   const parking = option.candidate.location;
   const leaveDestinationAt = returnStartsAt(trip);
-  const [transitThere, transitBack] = await Promise.all([
-    engine.transitItineraryArrivingBy(parking, trip.destination, trip.arriveBy),
-    leaveDestinationAt && engine.transitItineraryLeavingAt(trip.destination, parking, leaveDestinationAt),
+  const [there, back] = await Promise.all([
+    engine.transitItinerariesArrivingBy(parking, trip.destination, trip.arriveBy),
+    leaveDestinationAt && engine.transitItinerariesLeavingAt(trip.destination, parking, leaveDestinationAt),
   ]);
-  return { transitThere, transitBack };
+  return { transitThere: latestLeaving(there), transitBack: back ? earliestArriving(back) : null };
 }

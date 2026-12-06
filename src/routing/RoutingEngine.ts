@@ -32,6 +32,9 @@ interface TransitLegBase {
   /** Where the leg starts and ends: a stop's name, or null at the itinerary's own ends. */
   fromName: string | null;
   toName: string | null;
+  /** Where the leg starts and ends: for a ride, the stops where it boards and alights. */
+  from: LatLng;
+  to: LatLng;
   departAt: Date;
   arriveAt: Date;
   /** The way the leg goes, from its start to its end. */
@@ -90,14 +93,14 @@ export interface RoutingEngine {
   driveWithTraffic(from: LatLng, to: LatLng, departAt: Date): Promise<TrafficDrive | null>;
 
   /**
-   * The transit itinerary from `from` to `to` that arrives by `arriveBy` and leaves latest, the way
-   * `transitManyToOne` measures it. Null when there is none.
+   * The transit itineraries the engine offers from `from` to `to`, arriving by `arriveBy`, walking all
+   * the way included; empty when there is none.
    */
-  transitItineraryArrivingBy(from: LatLng, to: LatLng, arriveBy: Date): Promise<TransitItinerary | null>;
+  transitItinerariesArrivingBy(from: LatLng, to: LatLng, arriveBy: Date): Promise<TransitItinerary[]>;
 
   /**
-   * The transit itinerary from `from` to `to` that leaves at `leaveAt` or later and arrives first, the
-   * way `transitOneToMany` measures it. Null when there is none.
+   * The transit itineraries the engine offers from `from` to `to`, leaving at `leaveAt` or later, walking
+   * all the way included; empty when there is none.
    */
-  transitItineraryLeavingAt(from: LatLng, to: LatLng, leaveAt: Date): Promise<TransitItinerary | null>;
+  transitItinerariesLeavingAt(from: LatLng, to: LatLng, leaveAt: Date): Promise<TransitItinerary[]>;
 }

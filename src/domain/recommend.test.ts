@@ -3,7 +3,7 @@ import { recommend, returnStartsAt } from "./recommend";
 import type { LatLng, ParkingCandidate, TripRequest } from "./types";
 import type { EnvironmentalLabel, Zbe } from "./zbe";
 import { fakeRoutingEngine } from "../routing/fakeRoutingEngine";
-import type { TrafficDrive, TransitDuration } from "../routing/RoutingEngine";
+import type { TrafficDrive, TransitDuration, TransitItinerary } from "../routing/RoutingEngine";
 
 const origin: LatLng = { lat: 41.6, lng: 1.9 };
 const destination: LatLng = { lat: 41.387, lng: 2.17 };
@@ -177,10 +177,18 @@ describe("recommend", () => {
     const alsoInside = candidate("also-inside", 41.42, 3);
     const outside = candidate("outside", 41.45, 3);
     const all = [inside, alsoInside, outside];
+    // Walking all the way from each: no line boarded anywhere, so nothing to check but the parking.
+    const walkThere: TransitItinerary = {
+      departAt: new Date(arriveBy.getTime() - min(20) * 1000),
+      arriveAt: arriveBy,
+      transfers: 0,
+      legs: [],
+    };
     const engine = fakeRoutingEngine({
       ...trip,
       driveFromOrigin: all.map((c) => [c.location, min(10)]),
       transitToDestination: all.map((c) => [c.location, { durationS: min(20), transfers: 0 }]),
+      itinerariesToDestination: all.map((c) => [c.location, [walkThere]]),
     });
 
     const limited = await recommend({ ...trip, metropolitanFareOnly: true }, all, { zbes: [], metropolitanFareArea }, engine);
@@ -1470,5 +1478,147 @@ describe("recommend: Parking Conditions", () => {
   it("knows that street parking never closes, though no opening hours are given", async () => {
     expect(await verdictOn({ maxStay: "no", access: "yes" }, "street")).toBe("fine");
     expect(await verdictOn({ maxStay: "no", access: "yes" }, "car-park")).toBe("unknown opening-hours");
+  });
+});
+
+describe("recommend: Metropolitan Fare Area", () => {
+  // The area: a square holding the Parking Candidates (lng 2.0, lat 41.41 to 41.47) and the stops near them.
+  const metropolitanFareArea = squareZbe("fare", { lat: 41.38, lng: 1.95, side: 0.12 }).perimeter;
+  const datasets = { zbes: [], metropolitanFareArea };
+  const fareTrip = { ...trip, metropolitanFareOnly: true };
+  const insideStop = (n: number): LatLng => ({ lat: 41.39 + n * 0.01, lng: 2.02 });
+  const outsideStop: LatLng = { lat: 41.6, lng: 2.3 };
+  const hhmm = (time: string) => new Date(`2026-12-01T${time}:00+01:00`);
+
+  /** An itinerary of rides, each from one stop to the next of `stops`, leaving and arriving at the given times. */
+  function itinerary(departAt: string, arriveAt: string, ...stops: LatLng[]): TransitItinerary {
+    const legs = stops.slice(1).map((to, i) => ({
+      mode: "rail" as const,
+      line: `R${i + 1}`,
+      headsign: null,
+      color: null,
+      agency: null,
+      stopsBetween: 2,
+      fromName: `Stop ${i}`,
+      toName: `Stop ${i + 1}`,
+      from: stops[i]!,
+      to,
+      departAt: hhmm(departAt),
+      arriveAt: hhmm(arriveAt),
+      path: [stops[i]!, to],
+    }));
+    return { departAt: hhmm(departAt), arriveAt: hhmm(arriveAt), transfers: Math.max(legs.length - 1, 0), legs };
+  }
+
+  /** Candidates all 10 min from the Origin and 30 min by transit from the Destination, by the one-to-many durations. */
+  function engineFor(all: ParkingCandidate[], itineraries: [ParkingCandidate, TransitItinerary[]][], extra = {}) {
+    return fakeRoutingEngine({
+      ...trip,
+      driveFromOrigin: all.map((c) => [c.location, min(10)]),
+      transitToDestination: all.map((c) => [c.location, { durationS: min(30), transfers: 0 }]),
+      itinerariesToDestination: itineraries.map(([c, its]) => [c.location, its]),
+      ...extra,
+    });
+  }
+
+  it("drops an Option whose every itinerary changes lines outside the area", async () => {
+    const changesOutside = candidate("changes-outside", 41.41, 3);
+    const changesInside = candidate("changes-inside", 41.42, 3);
+    const engine = engineFor(
+      [changesOutside, changesInside],
+      [
+        [changesOutside, [itinerary("08:30", "08:58", insideStop(1), outsideStop, insideStop(2))]],
+        [changesInside, [itinerary("08:30", "08:58", insideStop(1), insideStop(3), insideStop(2))]],
+      ],
+    );
+
+    const recommendation = await recommend(fareTrip, [changesOutside, changesInside], datasets, engine);
+
+    expect(recommendation.options.map((o) => o.candidate.id)).toEqual(["changes-inside"]);
+  });
+
+  it("times an Option by the itinerary that changes lines only inside the area, and keeps it", async () => {
+    const c = candidate("c", 41.41, 3);
+    // The quickest itinerary changes at a stop outside the area; the one to take leaves 10 min earlier.
+    const quickest = itinerary("08:30", "08:58", insideStop(1), outsideStop, insideStop(2));
+    const toTake = itinerary("08:20", "08:55", insideStop(1), insideStop(3), insideStop(2));
+    const engine = engineFor([c], [[c, [quickest, toTake]]]);
+
+    const [option] = (await recommend(fareTrip, [c], datasets, engine)).options;
+
+    // Drive 10 + find a space 3 + transit 40 (08:20 to the 09:00 arrival).
+    expect(option).toMatchObject({
+      transitS: min(40),
+      transfers: 1,
+      doorToDoorS: min(53),
+      leaveParkingAt: hhmm("08:20"),
+      leaveOriginAt: hhmm("08:07"),
+      itineraries: { there: toTake, back: null },
+    });
+  });
+
+  it("with a return, needs a way back that changes lines only inside the area too, and times the Return Leg by it", async () => {
+    const noWayBack = candidate("no-way-back", 41.41, 3);
+    const both = candidate("both", 41.42, 3);
+    const all = [noWayBack, both];
+    const back = itinerary("18:05", "18:45", insideStop(2), insideStop(1));
+    const engine = engineFor(
+      all,
+      all.map((c) => [c, [itinerary("08:30", "08:58", insideStop(1), insideStop(2))]]),
+      {
+        leaveDestinationAt: hhmm("18:00"),
+        transitFromDestination: all.map((c) => [c.location, { durationS: min(30), transfers: 0 }]),
+        driveToOrigin: all.map((c) => [c.location, min(10)]),
+        itinerariesFromDestination: [
+          [noWayBack.location, [itinerary("18:05", "18:30", insideStop(2), outsideStop, insideStop(1))]],
+          [both.location, [back]],
+        ],
+      },
+    );
+
+    const recommendation = await recommend({ ...fareTrip, return: { getBackAt: hhmm("18:00") } }, all, datasets, engine);
+
+    expect(recommendation.options.map((o) => o.candidate.id)).toEqual(["both"]);
+    // Back on transit from 18:00 to 18:45, then the 10 min drive.
+    expect(recommendation.options[0]?.returnLeg).toMatchObject({
+      transitS: min(45),
+      driveFromParkingAt: hhmm("18:45"),
+      arriveOriginAt: hhmm("18:55"),
+    });
+    expect(recommendation.options[0]?.itineraries).toEqual({ there: expect.anything(), back });
+  });
+
+  it("asks for itineraries only until it has the five best that pass", async () => {
+    // Seven candidates in order of time; the second changes lines outside the area.
+    const all = [1, 2, 3, 4, 5, 6, 7].map((n) => candidate(`c${n}`, 41.4 + n * 0.005, n));
+    const engine = engineFor(
+      all,
+      all.map((c, i) => [
+        c,
+        [i === 1 ? itinerary("08:30", "08:58", insideStop(1), outsideStop) : itinerary("08:30", "08:58", insideStop(1), insideStop(2))],
+      ]),
+    );
+
+    const recommendation = await recommend(fareTrip, all, datasets, engine);
+
+    expect(recommendation.options.map((o) => o.candidate.id)).toEqual(["c1", "c3", "c4", "c5", "c6"]);
+    expect(all.map((c) => engine.itineraryCallsFor(c.location))).toEqual([1, 1, 1, 1, 1, 1, 0]);
+  });
+
+  it("checks the drive against the ZBEs again when the itinerary to take means leaving earlier", async () => {
+    // A ZBE that bars the car until 08:00. The drive passes through it 5 min after leaving the Origin.
+    const west = squareZbe("west", { lat: 41.52, lng: 1.8, side: 0.02 });
+    const zbe: Zbe = { ...west, restrictionWindow: { ...west.restrictionWindow, end: "08:00" } };
+    const c = candidate("c", 41.41, 3);
+    const drive = trafficDrive(c.location, 10, [41.53, 1.81, 5]);
+    // By the one-to-many time the car leaves at 08:17 and is in the ZBE at 08:22, after it ends; the
+    // itinerary to take leaves the parking at 08:02, so the car would leave at 07:49 and be in it at 07:54.
+    const engine = engineFor([c], [[c, [itinerary("08:02", "08:40", insideStop(1), insideStop(2))]]], {
+      trafficDriveFromOrigin: [[c.location, drive]],
+    });
+
+    const recommendation = await recommend(fareTrip, [c], { ...datasets, zbes: [zbe] }, engine);
+
+    expect(recommendation.options).toEqual([]);
   });
 });

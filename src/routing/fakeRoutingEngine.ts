@@ -30,11 +30,11 @@ export function fakeRoutingEngine(tables: {
   driveToOrigin?: [LatLng, number][];
   trafficDriveToOrigin?: [LatLng, FakeTrafficDrive | null][];
   /** Itineraries from a Parking Candidate to the Destination, arriving by `arriveBy`. */
-  itineraryToDestination?: [LatLng, TransitItinerary][];
+  itinerariesToDestination?: [LatLng, TransitItinerary[]][];
   /** Itineraries from the Destination to a Parking Candidate, leaving at `leaveDestinationAt`. */
-  itineraryFromDestination?: [LatLng, TransitItinerary][];
+  itinerariesFromDestination?: [LatLng, TransitItinerary[]][];
   maxPointsPerCall?: number;
-}): RoutingEngine {
+}): RoutingEngine & { itineraryCallsFor(candidate: LatLng): number } {
   const limit = tables.maxPointsPerCall ?? Infinity;
   const checkFairUse = (many: LatLng[]) => {
     if (many.length > limit) throw new Error(`${many.length} points in one call; fair use allows ${limit}`);
@@ -57,8 +57,11 @@ export function fakeRoutingEngine(tables: {
   const driveTo = table(tables.driveToOrigin);
   const trafficFrom = table(tables.trafficDriveFromOrigin);
   const trafficTo = table(tables.trafficDriveToOrigin);
-  const itineraryTo = table(tables.itineraryToDestination);
-  const itineraryFrom = table(tables.itineraryFromDestination);
+  const itinerariesTo = table(tables.itinerariesToDestination);
+  const itinerariesFrom = table(tables.itinerariesFromDestination);
+  /** How many times the itineraries were asked for, per Parking Candidate, both ways together. */
+  const itineraryCalls = new Map<string, number>();
+  const countItineraryCall = (p: LatLng) => itineraryCalls.set(key(p), (itineraryCalls.get(key(p)) ?? 0) + 1);
 
   /** A drive between the Origin and a Parking Candidate, looked up by the candidate in that direction's tables. */
   function traffic(
@@ -117,15 +120,18 @@ export function fakeRoutingEngine(tables: {
       }
       throw new Error(`A drive with traffic should start or end at the Origin, not ${key(from)} → ${key(to)}`);
     },
-    async transitItineraryArrivingBy(from, to, arriveBy) {
+    async transitItinerariesArrivingBy(from, to, arriveBy) {
       expectPoint("Outbound itinerary's Destination", to, tables.destination);
       expectTime("Outbound itinerary's arrive-by time", arriveBy, tables.arriveBy);
-      return itineraryTo.get(key(from)) ?? null;
+      countItineraryCall(from);
+      return itinerariesTo.get(key(from)) ?? [];
     },
-    async transitItineraryLeavingAt(from, to, leaveAt) {
+    async transitItinerariesLeavingAt(from, to, leaveAt) {
       expectPoint("Return itinerary's start", from, tables.destination);
       expectTime("Return itinerary's leave-at time", leaveAt, tables.leaveDestinationAt);
-      return itineraryFrom.get(key(to)) ?? null;
+      countItineraryCall(to);
+      return itinerariesFrom.get(key(to)) ?? [];
     },
+    itineraryCallsFor: (p: LatLng) => itineraryCalls.get(key(p)) ?? 0,
   };
 }

@@ -65,7 +65,7 @@ The rules for leaving a car at a Parking Candidate: fee, maximum stay, resident-
 _Avoid_: parking rules, restrictions (reserved for ZBEs)
 
 **Metropolitan Fare Area**:
-The 36 municipalities of the ATM's rings (corones) 1 and 2, within which a transit journey costs a single zone under the tarifa metropolitana. A Trip can be limited to Parking Candidates inside it, so that, with the Destination inside it too, a 1-zone ticket covers the transit.
+The 36 municipalities of the ATM's rings (corones) 1 and 2, within which a transit journey costs a single zone under the tarifa metropolitana. A Trip can be limited to it, so that a 1-zone ticket covers the transit: its Parking Candidates must lie inside it, and its transit must board and alight every line inside it, though a line or a drive may pass through other municipalities on the way.
 _Avoid_: zone 1, AMB, fare zone
 
 **Search Area**:
