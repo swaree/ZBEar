@@ -2,7 +2,18 @@ import type { RoutingEngine, TrafficDrive, TransitDuration } from "../routing/Ro
 import { distanceM } from "./geo";
 import { changesOnlyInside, earliestArriving, latestLeaving } from "./itineraries";
 import { DEFAULT_TIME_TO_FIND_SPACE_S, judgeParking } from "./parking";
-import type { Baseline, DirectDrive, Option, OptionReturnLeg, ParkingCandidate, Recommendation, Remark, TripRequest } from "./types";
+import type {
+  Baseline,
+  DirectDrive,
+  LatLng,
+  Option,
+  OptionReturnLeg,
+  ParkingCandidate,
+  Recommendation,
+  Remark,
+  SearchArea,
+  TripRequest,
+} from "./types";
 import {
   isDriveIllegal,
   isInsideAnyZbe,
@@ -18,6 +29,8 @@ export interface Datasets {
   zbes: Zbe[];
   /** Needed only by a Trip limited to the Metropolitan Fare Area. */
   metropolitanFareArea?: MultiPolygon;
+  /** None when absent: no Search Area is suggested. */
+  searchAreas?: SearchArea[];
 }
 
 const MAX_OPTIONS = 5;
@@ -25,14 +38,14 @@ const MAX_OPTIONS = 5;
 /** The Recommendation's tunable thresholds. */
 export interface RecommendSettings {
   /**
-   * The detour bound: a Parking Candidate is routed only when Origin → candidate → Destination
-   * is at most this many times Origin → Destination, all straight-line.
+   * The detour bound: a Parking Candidate (or Search Area) is routed only when Origin → candidate →
+   * Destination is at most this many times Origin → Destination, all straight-line.
    */
   maxDetourRatio: number;
   /**
-   * At most this many Parking Candidates are routed, those with the smallest detours. Transitous
-   * fair use allows 128 points per one-to-many call, and the Origin (in the transit calls) or the
-   * Destination (in the free-flow drive from the Origin) rides along.
+   * At most this many Parking Candidates are routed, those with the smallest detours, and as many Search
+   * Areas. Transitous fair use allows 128 points per one-to-many call, and the Origin (in the transit
+   * calls) or the Destination (in the free-flow drive from the Origin) rides along.
    */
   maxRoutedCandidates: number;
   /**
@@ -40,12 +53,21 @@ export interface RecommendSettings {
    * Only those can have their drive checked against the ZBEs, so the rest are never offered.
    */
   trafficPassSize: number;
+  /** How long finding a space on a Search Area's unscouted streets is taken to last. */
+  searchAreaTimeToFindSpaceS: number;
+  /** How many Search Areas, the best by free-flow door-to-door time among those beating the best Option, get a drive with traffic. */
+  searchAreaTrafficPassSize: number;
+  /** At most this many Search Areas are suggested. */
+  maxSearchAreas: number;
 }
 
 const DEFAULT_SETTINGS: RecommendSettings = {
   maxDetourRatio: 1.5,
   maxRoutedCandidates: 127,
   trafficPassSize: 20,
+  searchAreaTimeToFindSpaceS: 5 * 60,
+  searchAreaTrafficPassSize: 5,
+  maxSearchAreas: 3,
 };
 
 export async function recommend(
@@ -55,28 +77,40 @@ export async function recommend(
   engine: RoutingEngine,
   settings: Partial<RecommendSettings> = {},
 ): Promise<Recommendation> {
-  const { maxDetourRatio, maxRoutedCandidates, trafficPassSize } = { ...DEFAULT_SETTINGS, ...settings };
+  const {
+    maxDetourRatio,
+    maxRoutedCandidates,
+    trafficPassSize,
+    searchAreaTimeToFindSpaceS,
+    searchAreaTrafficPassSize,
+    maxSearchAreas,
+  } = { ...DEFAULT_SETTINGS, ...settings };
   const directDistanceM = Math.max(distanceM(trip.origin, trip.destination), 1);
   const fareArea = trip.metropolitanFareOnly ? datasets.metropolitanFareArea : undefined;
   if (trip.metropolitanFareOnly && !fareArea) throw new Error("the Metropolitan Fare Area isn't loaded");
-  const candidates = allCandidates
-    .map((candidate) => ({
-      candidate,
-      detour: (distanceM(trip.origin, candidate.location) + distanceM(candidate.location, trip.destination)) / directDistanceM,
-    }))
-    // Parking Candidates should already be outside every ZBE; this is the safety net for Curated ones.
-    .filter(
-      ({ candidate, detour }) =>
-        detour <= maxDetourRatio &&
-        !isInsideAnyZbe(candidate.location, datasets.zbes) &&
-        (!fareArea || isInsideArea(candidate.location, fareArea)),
-    )
-    .sort((a, b) => a.detour - b.detour)
-    .slice(0, maxRoutedCandidates)
-    .map(({ candidate }): RoutedCandidate => ({
+  /** The places worth routing: outside every ZBE (and inside the fare area when limited to it), smallest detours first. */
+  const worthRouting = <T extends { location: LatLng }>(places: T[]): T[] =>
+    places
+      .map((place) => ({
+        place,
+        detour: (distanceM(trip.origin, place.location) + distanceM(place.location, trip.destination)) / directDistanceM,
+      }))
+      // Parking Candidates should already be outside every ZBE; this is the safety net for Curated ones.
+      .filter(
+        ({ place, detour }) =>
+          detour <= maxDetourRatio &&
+          !isInsideAnyZbe(place.location, datasets.zbes) &&
+          (!fareArea || isInsideArea(place.location, fareArea)),
+      )
+      .sort((a, b) => a.detour - b.detour)
+      .slice(0, maxRoutedCandidates)
+      .map(({ place }) => place);
+  const candidates = worthRouting(allCandidates).map(
+    (candidate): RoutedCandidate => ({
       ...candidate,
       timeToFindSpaceS: candidate.timeToFindSpaceS ?? DEFAULT_TIME_TO_FIND_SPACE_S[candidate.kind],
-    }));
+    }),
+  );
   const locations = candidates.map((c) => c.location);
   const leaveDestinationAt = returnStartsAt(trip);
   // The Origin rides along in the candidates' transit calls: that gives the Baseline for free.
@@ -87,32 +121,40 @@ export async function recommend(
     leaveDestinationAt && engine.transitOneToMany(trip.destination, [...locations, trip.origin], leaveDestinationAt),
     leaveDestinationAt && engine.driveFreeFlowManyToOne(locations, trip.origin),
   ]);
-  const transit = transitWithOrigin.slice(0, locations.length);
-  const drive = driveWithDestination.slice(0, locations.length);
   const directDriveFreeFlowS = driveWithDestination[locations.length] ?? null;
-  const returnTransit = returnTransitWithOrigin && returnTransitWithOrigin.slice(0, locations.length);
   const baseline = baselineOf(
     trip,
     transitWithOrigin[locations.length] ?? null,
     leaveDestinationAt && { leaveDestinationAt, transit: returnTransitWithOrigin?.[locations.length] ?? null },
   );
 
-  // First pass: free-flow drive times, for every routed candidate. With a return, a candidate
-  // must be reachable both ways.
-  const firstPass = candidates
-    .flatMap((candidate, i): FirstPassEntry[] => {
-      const transitThere = transit[i];
-      const driveThereS = drive[i];
-      if (transitThere == null || driveThereS == null) return [];
-      const outboundS = driveThereS + candidate.timeToFindSpaceS + transitThere.durationS;
-      if (!returnTransit || !returnDrive) return [{ candidate, transitThere, outboundS, transitBack: null, scoreS: outboundS }];
-      const transitBack = returnTransit[i];
-      const driveBackS = returnDrive[i];
-      if (transitBack == null || driveBackS == null) return [];
-      return [{ candidate, transitThere, outboundS, transitBack, scoreS: outboundS + transitBack.durationS + driveBackS }];
-    })
-    .sort((a, b) => a.scoreS - b.scoreS)
-    .slice(0, trafficPassSize);
+  /**
+   * First pass: free-flow drive times, for every routed candidate, best first. With a return, a candidate
+   * must be reachable both ways.
+   */
+  const firstPassOf = (routed: RoutedCandidate[], durations: RoutedDurations): FirstPassEntry[] =>
+    routed
+      .flatMap((candidate, i): FirstPassEntry[] => {
+        const transitThere = durations.transit[i];
+        const driveThereS = durations.drive[i];
+        if (transitThere == null || driveThereS == null) return [];
+        const outboundS = driveThereS + candidate.timeToFindSpaceS + transitThere.durationS;
+        if (!durations.returnTransit || !durations.returnDrive) {
+          return [{ candidate, transitThere, outboundS, transitBack: null, scoreS: outboundS }];
+        }
+        const transitBack = durations.returnTransit[i];
+        const driveBackS = durations.returnDrive[i];
+        if (transitBack == null || driveBackS == null) return [];
+        return [{ candidate, transitThere, outboundS, transitBack, scoreS: outboundS + transitBack.durationS + driveBackS }];
+      })
+      .sort((a, b) => a.scoreS - b.scoreS);
+
+  const firstPass = firstPassOf(candidates, {
+    transit: transitWithOrigin.slice(0, locations.length),
+    drive: driveWithDestination.slice(0, locations.length),
+    returnTransit: returnTransitWithOrigin && returnTransitWithOrigin.slice(0, locations.length),
+    returnDrive,
+  }).slice(0, trafficPassSize);
 
   const atArrival = trip.arriveBy.getTime();
   // Direct Drive's drives with traffic run alongside the traffic pass: there, departing when the free-flow
@@ -128,23 +170,27 @@ export async function recommend(
           ),
           leaveDestinationAt ? engine.driveWithTraffic(trip.destination, trip.origin, leaveDestinationAt) : null,
         ]);
-  // Traffic pass: the drive from the Origin, departing when the free-flow drive says to, and the drive
-  // back, departing when the return transit reaches the parking.
-  const trafficPass = await Promise.all(
-    firstPass.map(async ({ candidate, transitThere, outboundS, transitBack }) => {
-      const back =
-        leaveDestinationAt && transitBack
-          ? { transit: transitBack, departAt: new Date(leaveDestinationAt.getTime() + transitBack.durationS * 1000) }
-          : null;
-      const [driveThere, driveBack] = await Promise.all([
-        engine.driveWithTraffic(trip.origin, candidate.location, new Date(atArrival - outboundS * 1000)),
-        back && engine.driveWithTraffic(candidate.location, trip.origin, back.departAt),
-      ]);
-      return { candidate, transitThere, driveThere, back: back && { ...back, drive: driveBack } };
-    }),
-  );
+  /**
+   * Traffic pass: the drive from the Origin, departing when the free-flow drive says to, and the drive
+   * back, departing when the return transit reaches the parking.
+   */
+  const trafficPassOf = (entries: FirstPassEntry[]) =>
+    Promise.all(
+      entries.map(async ({ candidate, transitThere, outboundS, transitBack }) => {
+        const back =
+          leaveDestinationAt && transitBack
+            ? { transit: transitBack, departAt: new Date(leaveDestinationAt.getTime() + transitBack.durationS * 1000) }
+            : null;
+        const [driveThere, driveBack] = await Promise.all([
+          engine.driveWithTraffic(trip.origin, candidate.location, new Date(atArrival - outboundS * 1000)),
+          back && engine.driveWithTraffic(candidate.location, trip.origin, back.departAt),
+        ]);
+        return { candidate, transitThere, driveThere, back: back && { ...back, drive: driveBack } };
+      }),
+    );
 
   const label = trip.vehicleLabel ?? "none";
+  const searchAreaIds = new Set((datasets.searchAreas ?? []).map((area) => area.id));
   /**
    * An Option from its drives with traffic and its transit there (and back, with a return), each timed
    * by the transit: null when a drive would then be inside a ZBE while it bars the car.
@@ -176,7 +222,10 @@ export async function recommend(
     const arriveParkingAt = leaveOriginAt + driveThere.durationS * 1000;
     // With no return, the car stays at least until the traveller reaches the Destination.
     const driveAwayAt = returnLeg ? returnLeg.driveFromParkingAt.getTime() : atArrival;
-    const parking = judgeParking(candidate, { from: arriveParkingAt, until: driveAwayAt, openEnded: !returnLeg });
+    // Nothing is known of a Search Area's streets, so it has no Parking Conditions to judge.
+    const parking = searchAreaIds.has(candidate.id)
+      ? { conflicts: [], remarks: [] }
+      : judgeParking(candidate, { from: arriveParkingAt, until: driveAwayAt, openEnded: !returnLeg });
     return {
       candidate,
       driveS: driveThere.durationS,
@@ -195,20 +244,24 @@ export async function recommend(
     };
   };
 
-  const ranked: RankedOption[] = [];
-  for (const { candidate, transitThere, driveThere, back } of trafficPass) {
-    if (!driveThere || (back && !back.drive)) continue;
-    const option = optionOf(candidate, driveThere, transitThere, back && { transit: back.transit, drive: back.drive! });
-    if (option) ranked.push({ option, candidate, driveThere, driveBack: back?.drive ?? null });
-  }
-  ranked.sort((x, y) => byRank(x.option, y.option));
+  /** The legal Options of a traffic pass, ranked. */
+  const rankedOf = (trafficPass: Awaited<ReturnType<typeof trafficPassOf>>): RankedOption[] => {
+    const ranked: RankedOption[] = [];
+    for (const { candidate, transitThere, driveThere, back } of trafficPass) {
+      if (!driveThere || (back && !back.drive)) continue;
+      const option = optionOf(candidate, driveThere, transitThere, back && { transit: back.transit, drive: back.drive! });
+      if (option) ranked.push({ option, candidate, driveThere, driveBack: back?.drive ?? null });
+    }
+    return ranked.sort((x, y) => byRank(x.option, y.option));
+  };
 
   /**
-   * The best Options whose transit boards and alights every line inside the Metropolitan Fare Area, there
-   * and back, each timed by the itineraries that do. Each check takes full itineraries, so the Options
-   * are checked best first, only until no unchecked one could still make the five.
+   * The best `count` of the ranked Options whose transit boards and alights every line inside the
+   * Metropolitan Fare Area, there and back, each timed by the itineraries that do. Each check takes full
+   * itineraries, so the Options are checked best first, only until no unchecked one could still make
+   * the count.
    */
-  async function changingOnlyInside(area: MultiPolygon): Promise<Option[]> {
+  async function changingOnlyInside(area: MultiPolygon, ranked: RankedOption[], count: number): Promise<Option[]> {
     const accept = changesOnlyInside(area);
     const check = async ({ option, candidate, driveThere, driveBack }: RankedOption): Promise<Option | null> => {
       const parking = candidate.location;
@@ -241,17 +294,55 @@ export async function recommend(
       if (option) kept.push(option);
       kept.sort(byRank);
       // An itinerary that changes lines only inside the area is rarely quicker than the quickest of all,
-      // so an unchecked Option ranked below the fifth kept one is taken not to beat it.
-      const fifth = kept[MAX_OPTIONS - 1];
+      // so an unchecked Option ranked below the last one kept is taken not to beat it.
+      const last = kept[count - 1];
       const firstUnchecked = ranked[i + 1]?.option;
-      if (fifth && (!firstUnchecked || byRank(fifth, firstUnchecked) <= 0)) break;
+      if (last && (!firstUnchecked || byRank(last, firstUnchecked) <= 0)) break;
     }
-    return kept.slice(0, MAX_OPTIONS);
+    return kept.slice(0, count);
   }
 
-  const options = fareArea ? await changingOnlyInside(fareArea) : ranked.slice(0, MAX_OPTIONS).map((r) => r.option);
+  const ranked = rankedOf(await trafficPassOf(firstPass));
+  const options = fareArea
+    ? await changingOnlyInside(fareArea, ranked, MAX_OPTIONS)
+    : ranked.slice(0, MAX_OPTIONS).map((r) => r.option);
 
-  const [directDriveThere, directDriveBack] = await directDrives;
+  /**
+   * The Search Areas worth scouting: routed like Parking Candidates, with a space on their streets taking
+   * a while to find, and suggested only when quicker door to door than `bestS`. Routed only once the
+   * Options are known, so that the traffic pass skips any Search Area that can't beat them.
+   */
+  async function searchAreasBeating(bestS: number): Promise<Option[]> {
+    const areas = worthRouting(datasets.searchAreas ?? []).map(
+      (area): RoutedCandidate => ({
+        ...area,
+        kind: "street",
+        conditions: {},
+        timeToFindSpaceS: searchAreaTimeToFindSpaceS,
+      }),
+    );
+    if (areas.length === 0) return [];
+    const areaLocations = areas.map((a) => a.location);
+    const [transit, drive, returnTransit, returnDrive] = await Promise.all([
+      engine.transitManyToOne(areaLocations, trip.destination, trip.arriveBy),
+      engine.driveFreeFlowOneToMany(trip.origin, areaLocations),
+      leaveDestinationAt && engine.transitOneToMany(trip.destination, areaLocations, leaveDestinationAt),
+      leaveDestinationAt && engine.driveFreeFlowManyToOne(areaLocations, trip.origin),
+    ]);
+    // A drive with traffic is rarely quicker than a free-flow one, so one that can't beat `bestS` free-flow won't with traffic.
+    const firstPass = firstPassOf(areas, { transit, drive, returnTransit, returnDrive })
+      .filter((entry) => entry.scoreS < bestS)
+      .slice(0, searchAreaTrafficPassSize);
+    const ranked = rankedOf(await trafficPassOf(firstPass));
+    const checked = fareArea ? await changingOnlyInside(fareArea, ranked, maxSearchAreas) : ranked.map((r) => r.option);
+    return checked.filter((option) => option.doorToDoorS < bestS).slice(0, maxSearchAreas);
+  }
+
+  const [searchAreas, [directDriveThere, directDriveBack]] = await Promise.all([
+    // With no Option, a Search Area must at least beat the Baseline.
+    searchAreasBeating(options[0]?.doorToDoorS ?? baselineDoorToDoorS(baseline)),
+    directDrives,
+  ]);
   const directDrive = directDriveOf(
     trip,
     directDriveThere,
@@ -259,7 +350,15 @@ export async function recommend(
     datasets.zbes,
     baseline,
   );
-  return { options, directDrive, baseline };
+  return { options, searchAreas, directDrive, baseline };
+}
+
+/** The one-to-many durations of the routed candidates, in their order; the return ones null when the Trip has no return. */
+interface RoutedDurations {
+  transit: (TransitDuration | null)[];
+  drive: (number | null)[];
+  returnTransit: (TransitDuration | null)[] | null;
+  returnDrive: (number | null)[] | null;
 }
 
 const tierOf = (option: Option) => (option.parkingConflicts.length > 0 ? 1 : 0);
@@ -332,7 +431,12 @@ function directDriveOf(
 
 /** Positive when faster than the Baseline, both ways when it has a return; null when there is no Baseline. */
 function timeSavedAgainst(baseline: Baseline | null, doorToDoorS: number): number | null {
-  return baseline ? baseline.transitS + (baseline.returnLeg?.transitS ?? 0) - doorToDoorS : null;
+  return baseline ? baselineDoorToDoorS(baseline) - doorToDoorS : null;
+}
+
+/** The Baseline's door-to-door time, both ways when it has a return; anything beats no Baseline. */
+function baselineDoorToDoorS(baseline: Baseline | null): number {
+  return baseline ? baseline.transitS + (baseline.returnLeg?.transitS ?? 0) : Infinity;
 }
 
 /** A Parking Candidate being routed, with its time to find a space settled. */

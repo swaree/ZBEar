@@ -1,4 +1,11 @@
-import type { DiscoveredParkingCandidate, LatLng, ParkingCandidateDataset, ParkingConditions, ParkingKind } from "../domain/types";
+import type {
+  DiscoveredParkingCandidate,
+  LatLng,
+  ParkingCandidateDataset,
+  ParkingConditions,
+  ParkingKind,
+  SearchArea,
+} from "../domain/types";
 import { isInsideAnyZbe, type Zbe } from "../domain/zbe";
 import { NearbyIndex } from "./nearbyIndex";
 
@@ -16,6 +23,8 @@ export interface OverpassPlace {
 const MAX_STOP_DISTANCE_M = 500;
 /** Car parks within this distance of each other merge into one Parking Candidate, in m. */
 const MERGE_DISTANCE_M = 150;
+/** Unserved transit stops within this distance of each other make one Search Area, in m. */
+const SEARCH_AREA_MERGE_DISTANCE_M = 500;
 
 /**
  * OSM `access` values that bar a member of the public. Resident-only (`residents`) is not
@@ -66,25 +75,42 @@ export function buildParkingCandidates(input: {
       !isInsideAnyZbe(location, input.zbes) &&
       stops.within(location).length > 0,
   );
-  const candidates = mergeNeighbours(carParks, input.mergeDistanceM ?? MERGE_DISTANCE_M).map(
+  const candidates = mergeNeighbours(carParks, input.mergeDistanceM ?? MERGE_DISTANCE_M, carParkPriority).map(
     ({ element, tags, location }): DiscoveredParkingCandidate => ({
       id: idOf(element),
-      name: tags.name ?? nameNear(stops.within(location)),
+      name: tags.name ?? carParkNameNear(stops.within(location)),
       location,
       kind: kindOf(tags),
       conditions: conditionsOf(tags),
     }),
   );
-  return { dataset: { builtAt: input.builtAt.toISOString(), candidates } };
+  const nearCandidates = new NearbyIndex(candidates, input.maxStopDistanceM ?? MAX_STOP_DISTANCE_M);
+  const unservedStops = places.filter(
+    ({ tags, location }) =>
+      isTransitStop(tags) && !isInsideAnyZbe(location, input.zbes) && nearCandidates.within(location).length === 0,
+  );
+  const searchAreas = mergeNeighbours(unservedStops, SEARCH_AREA_MERGE_DISTANCE_M, stopPriority).map(
+    ({ element, location }): SearchArea => {
+      // Its own stop first, at no distance.
+      const stop = stopNameNear(stops.within(location));
+      return { id: `area:${idOf(element)}`, name: `Streets near ${stop ?? "a transit stop"}`, location };
+    },
+  );
+  return { dataset: { builtAt: input.builtAt.toISOString(), candidates, searchAreas } };
+}
+
+/** A name for an unnamed car park, from the nearest transit stop that has one. */
+function carParkNameNear(stopsNearestFirst: Place[]): string {
+  const stop = stopNameNear(stopsNearestFirst);
+  return stop ? `Car park near ${stop}` : "Car park";
 }
 
 /**
- * A name for an unnamed car park, from the nearest transit stop that has one. A rail
- * platform's name is usually its track number ("Via 1"), which says nothing about the place.
+ * The name of the nearest transit stop that says where it is. A rail platform's name is usually its
+ * track number ("Via 1"), which says nothing about the place.
  */
-function nameNear(stopsNearestFirst: Place[]): string {
-  const stop = stopsNearestFirst.find((s) => s.tags.name && s.tags.railway !== "platform");
-  return stop ? `Car park near ${stop.tags.name}` : "Car park";
+function stopNameNear(stopsNearestFirst: Place[]): string | null {
+  return stopsNearestFirst.find((s) => s.tags.name && s.tags.railway !== "platform")?.tags.name ?? null;
 }
 
 interface Place {
@@ -94,31 +120,40 @@ interface Place {
 }
 
 /**
- * Merges car parks within `distanceM` of each other into one, which takes the place (name,
- * location, kind, Parking Conditions and ID) of the first of them: a P+R, else a car park mapped
- * as such rather than by its entrance, else the lowest OSM ID. New OSM elements get higher IDs, so mapping another car park nearby, or editing one,
- * leaves the candidate's ID alone unless the newcomer is a P+R. Each car park joins the first
- * one near it rather than chaining through neighbours, so a row of car parks along a street
- * doesn't become one candidate a kilometre long. The result is in OSM ID order, whatever the
- * input order.
+ * Merges places within `distanceM` of each other into one, which takes the place of the first of them
+ * by `priority`, else the lowest OSM ID. New OSM elements get higher IDs, so mapping another place
+ * nearby, or editing one, leaves the merged one's ID alone unless the newcomer has a higher priority.
+ * Each place joins the first one near it rather than chaining through neighbours, so a row of car parks
+ * (or stops) along a street doesn't become one a kilometre long. The result is in OSM ID order,
+ * whatever the input order.
  */
-function mergeNeighbours(carParks: Place[], distanceM: number): Place[] {
-  const isParkAndRide = (p: Place) => Number(kindOf(p.tags) === "park-and-ride");
-  const isWholeCarPark = (p: Place) => Number(p.tags.amenity === "parking");
-  const byPriority = [...carParks].sort(
-    (a, b) =>
-      isParkAndRide(b) - isParkAndRide(a) || isWholeCarPark(b) - isWholeCarPark(a) || compareIds(a.element, b.element),
-  );
+function mergeNeighbours(places: Place[], distanceM: number, priority: (place: Place) => number): Place[] {
+  const byPriority = [...places].sort((a, b) => priority(b) - priority(a) || compareIds(a.element, b.element));
   const index = new NearbyIndex(byPriority, distanceM);
   const merged = new Set<Place>();
   const kept: Place[] = [];
-  for (const carPark of byPriority) {
-    if (merged.has(carPark)) continue;
-    kept.push(carPark);
-    for (const neighbour of index.within(carPark.location)) merged.add(neighbour);
+  for (const place of byPriority) {
+    if (merged.has(place)) continue;
+    kept.push(place);
+    for (const neighbour of index.within(place.location)) merged.add(neighbour);
   }
   return kept.sort((a, b) => compareIds(a.element, b.element));
 }
+
+/**
+ * Which car park a merged Parking Candidate is made from: a P+R, else a car park mapped as such rather
+ * than by its entrance.
+ */
+const carParkPriority = (p: Place) =>
+  2 * Number(kindOf(p.tags) === "park-and-ride") + Number(p.tags.amenity === "parking");
+
+/** Which stop a Search Area is built around: a station (rail, metro or bus) before any other stop. */
+const stopPriority = ({ tags }: Place) =>
+  Number(
+    ["station", "halt"].includes(tags.railway ?? "") ||
+      tags.public_transport === "station" ||
+      tags.amenity === "bus_station",
+  );
 
 const idOf = (element: OverpassPlace) => `osm:${element.type}/${element.id}`;
 

@@ -12,6 +12,7 @@ import type {
   ParkingConflict,
   Recommendation,
   Remark,
+  SearchArea,
   TripRequest,
   TripReturn,
 } from "../domain/types";
@@ -23,8 +24,14 @@ import { mapboxEngine } from "../routing/mapbox";
 import type { RideMode, RoutingEngine, TransitItinerary } from "../routing/RoutingEngine";
 import { transitousEngine } from "../routing/transitous";
 import { formatDuration } from "./duration";
-import { MapView, type DrawnPart } from "./MapView";
-import { googleMapsDrivingUrl, googleMapsTransitUrl, wazeNavigationUrl } from "./mapLinks";
+import { MapView, SEARCH_AREA_RADIUS_M, type DrawnPart } from "./MapView";
+import {
+  googleMapsDrivingUrl,
+  googleMapsSatelliteUrl,
+  googleMapsTransitUrl,
+  googleStreetViewUrl,
+  wazeNavigationUrl,
+} from "./mapLinks";
 import { readTripReturn, type ReturnForm, type ReturnMode } from "./tripReturn";
 
 /** Operators' timetables (notably Rodalies) only reach a few days ahead. */
@@ -41,6 +48,7 @@ const RETURN_MODES: { mode: ReturnMode; label: string }[] = [
 const NO_ZBES: Zbe[] = [];
 const NO_CANDIDATES: ParkingCandidate[] = [];
 const NO_PARTS: DrawnPart[] = [];
+const NO_OPTIONS: Option[] = [];
 
 /** Which of a round trip's legs the map draws. */
 type DrawnLegs = "both" | "outbound" | "return";
@@ -74,7 +82,7 @@ export function App() {
   // Parking Candidates the traveller discarded for the planned Trip; planning it afresh forgets them.
   const [discarded, setDiscarded] = useState<ReadonlySet<string>>(new Set());
   const [drawnLegs, setDrawnLegs] = useState<DrawnLegs>("both");
-  // Keyed by Parking Candidate id, for the Options of the planned Trip only.
+  // Keyed by Parking Candidate (or Search Area) id, for the Options and Search Areas of the planned Trip only.
   const [details, setDetails] = useState<ReadonlyMap<string, DetailsState>>(new Map());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -83,6 +91,7 @@ export function App() {
   const [zbes, setZbes] = useState<Zbe[] | null>(null);
   const [zbeError, setZbeError] = useState<string | null>(null);
   const [candidates, setCandidates] = useState<ParkingCandidate[] | null>(null);
+  const [searchAreas, setSearchAreas] = useState<SearchArea[]>([]);
   const [candidateError, setCandidateError] = useState<string | null>(null);
   const [fareArea, setFareArea] = useState<MultiPolygon | null>(null);
   const [fareAreaError, setFareAreaError] = useState<string | null>(null);
@@ -95,7 +104,11 @@ export function App() {
       (err: unknown) => !cancelled && setZbeError(message(err)),
     );
     loadDiscoveredParkingCandidates().then(
-      (loaded) => !cancelled && setCandidates(loaded),
+      (loaded) => {
+        if (cancelled) return;
+        setCandidates(loaded.candidates);
+        setSearchAreas(loaded.searchAreas);
+      },
       (err: unknown) => !cancelled && setCandidateError(message(err)),
     );
     loadMetropolitanFareArea().then(
@@ -107,13 +120,13 @@ export function App() {
     };
   }, []);
 
-  // Itineraries are heavy, so they are fetched only for the Options shown, once those are known: one
-  // Option at a time, best first, so the selected one arrives first and Transitous isn't sent a burst.
+  // Itineraries are heavy, so they are fetched only for the Options and Search Areas shown, once those are
+  // known: one at a time, best Option first, so the selected one arrives first and Transitous isn't sent a burst.
   useEffect(() => {
     if (!planned) return;
     let cancelled = false;
     void (async () => {
-      for (const option of planned.recommendation.options) {
+      for (const option of [...planned.recommendation.options, ...planned.recommendation.searchAreas]) {
         if (cancelled) return;
         let result: DetailsState;
         try {
@@ -133,7 +146,10 @@ export function App() {
     () => planned?.recommendation.options.filter((o) => !discarded.has(o.candidate.id)) ?? [],
     [planned, discarded],
   );
-  const selectedOption = shownOptions.find((o) => o.candidate.id === selected);
+  const shownSearchAreas = planned?.recommendation.searchAreas ?? NO_OPTIONS;
+  // A Search Area is evaluated as an Option is, so it is selected and drawn as one.
+  const selectedOption = [...shownOptions, ...shownSearchAreas].find((o) => o.candidate.id === selected);
+  const selectedIsSearchArea = selectedOption != null && shownSearchAreas.includes(selectedOption);
   const selectedDetails = selected ? details.get(selected) : undefined;
   // The drives are drawn as soon as the Option is selected; its walks and rides join once its details load.
   const drawnParts = useMemo(
@@ -149,6 +165,7 @@ export function App() {
   );
 
   const optionCandidates = useMemo(() => shownOptions.map((o) => o.candidate), [shownOptions]);
+  const searchAreaCircles = useMemo(() => shownSearchAreas.map((o) => o.candidate), [shownSearchAreas]);
 
   const origin = parseLatLng(originText);
   const destination = parseLatLng(destinationText);
@@ -196,11 +213,20 @@ export function App() {
     setError(null);
     try {
       const offered = excluding.size > 0 ? candidates.filter((c) => !excluding.has(c.id)) : candidates;
-      const recommendation = await recommend(trip, offered, { zbes, metropolitanFareArea: fareArea ?? undefined }, engine);
-      const fitTo = [trip.origin, trip.destination, ...recommendation.options.map((o) => o.candidate.location)];
+      const recommendation = await recommend(
+        trip,
+        offered,
+        { zbes, metropolitanFareArea: fareArea ?? undefined, searchAreas },
+        engine,
+      );
+      const fitTo = [
+        trip.origin,
+        trip.destination,
+        ...[...recommendation.options, ...recommendation.searchAreas].map((o) => o.candidate.location),
+      ];
       setDetails(new Map());
       setPlanned({ trip, recommendation, fitTo });
-      setSelected(recommendation.options[0]?.candidate.id ?? null);
+      setSelected((recommendation.options[0] ?? recommendation.searchAreas[0])?.candidate.id ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -410,6 +436,30 @@ export function App() {
                 back.
               </p>
             )}
+            {shownSearchAreas.length > 0 && (
+              <section className="search-areas" aria-labelledby="search-areas-title">
+                <h2 id="search-areas-title">
+                  Search Areas
+                  <span className="hint">
+                    No parking is known here, but these could beat {shownOptions.length > 0 ? "the best Option" : "transit only"}:
+                    look for a space on the streets within a 10-minute walk ({SEARCH_AREA_RADIUS_M} m) of the stop. Scout them first.
+                  </span>
+                </h2>
+                <ol className="options">
+                  {shownSearchAreas.map((o) => (
+                    <OptionCard
+                      key={o.candidate.id}
+                      option={o}
+                      searchArea={{ quickerThanBestS: shownOptions[0] ? shownOptions[0].doorToDoorS - o.doorToDoorS : null }}
+                      details={details.get(o.candidate.id)}
+                      arrival={planned.trip.arriveBy}
+                      selected={o.candidate.id === selected}
+                      onSelect={() => setSelected(o.candidate.id)}
+                    />
+                  ))}
+                </ol>
+              </section>
+            )}
           </section>
         )}
 
@@ -450,6 +500,7 @@ export function App() {
             optionCandidates={optionCandidates}
             zbes={zbes ?? NO_ZBES}
             fareArea={metropolitanFareOnly ? fareArea : null}
+            searchAreas={searchAreaCircles}
             selectedId={selected}
             fitTo={planned?.fitTo ?? null}
             drawn={drawnParts}
@@ -479,6 +530,12 @@ export function App() {
                 <span className="legend-drive" aria-hidden="true" /> drive <span className="legend-ride" aria-hidden="true" />{" "}
                 rail, metro, tram <span className="legend-bus" aria-hidden="true" /> bus{" "}
                 <span className="legend-walk" aria-hidden="true" /> walk
+                {selectedIsSearchArea && (
+                  <>
+                    {" "}
+                    <span className="legend-search-area" aria-hidden="true" /> streets to search
+                  </>
+                )}
               </p>
             </div>
           )}
@@ -488,8 +545,13 @@ export function App() {
   );
 }
 
+/**
+ * An Option's card, or a Search Area's: the drive ends at its stop, and the space is found on the streets
+ * around it, so it has no Parking Conditions, scout links instead, and can't be discarded.
+ */
 function OptionCard({
   option,
+  searchArea,
   details,
   arrival,
   selected,
@@ -497,16 +559,22 @@ function OptionCard({
   onDiscard,
 }: {
   option: Option;
+  /** Set for a Search Area: how much quicker it is than the best Option, null when there is none. */
+  searchArea?: { quickerThanBestS: number | null };
   details: DetailsState;
   arrival: Date;
   selected: boolean;
   onSelect: () => void;
-  onDiscard: () => void;
+  onDiscard?: () => void;
 }) {
   const conflicting = option.parkingConflicts.length > 0;
   const parking = option.candidate.location;
   return (
-    <li className={["option", selected && "selected", conflicting && "conflicting"].filter(Boolean).join(" ")}>
+    <li
+      className={["option", searchArea && "search-area", selected && "selected", conflicting && "conflicting"]
+        .filter(Boolean)
+        .join(" ")}
+    >
       <button type="button" onClick={onSelect} aria-pressed={selected} aria-expanded={selected}>
         <div className="option-head">
           <span className="option-name">{option.candidate.name}</span>
@@ -515,9 +583,13 @@ function OptionCard({
             {option.returnLeg && <span className="hint"> round trip</span>}
           </span>
         </div>
+        {searchArea?.quickerThanBestS != null && (
+          <div className="time-saved">{formatDuration(searchArea.quickerThanBestS)} quicker than the best Option</div>
+        )}
         {option.timeSavedS != null && <TimeSaved seconds={option.timeSavedS} />}
         <div className="option-split">
-          drive {formatDuration(option.driveS)} · find a space {formatDuration(option.timeToFindSpaceS)} · transit{" "}
+          drive {formatDuration(option.driveS)} · find a space{searchArea && " on the street"}{" "}
+          {formatDuration(option.timeToFindSpaceS)} · transit{" "}
           {formatDuration(option.transitS)} ({transfers(option.transfers)})
         </div>
         <div className="option-times">
@@ -547,8 +619,20 @@ function OptionCard({
       </button>
       {selected && (
         <div className="option-details">
+          {searchArea && (
+            <p className="navigate">
+              Scout the streets:{" "}
+              <a href={googleMapsSatelliteUrl(parking)} target="_blank" rel="noopener noreferrer">
+                Satellite view
+              </a>{" "}
+              ·{" "}
+              <a href={googleStreetViewUrl(parking)} target="_blank" rel="noopener noreferrer">
+                Street View
+              </a>
+            </p>
+          )}
           <p className="navigate">
-            Navigate to the parking:{" "}
+            Navigate to the {searchArea ? "stop" : "parking"}:{" "}
             <a href={googleMapsDrivingUrl(parking)} target="_blank" rel="noopener noreferrer">
               Google Maps
             </a>{" "}
@@ -579,11 +663,13 @@ function OptionCard({
           )}
         </div>
       )}
-      <div className="option-actions">
-        <button type="button" className="discard" onClick={onDiscard}>
-          Discard
-        </button>
-      </div>
+      {onDiscard && (
+        <div className="option-actions">
+          <button type="button" className="discard" onClick={onDiscard}>
+            Discard
+          </button>
+        </div>
+      )}
     </li>
   );
 }

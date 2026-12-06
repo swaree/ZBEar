@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { recommend, returnStartsAt } from "./recommend";
-import type { LatLng, ParkingCandidate, TripRequest } from "./types";
+import type { LatLng, ParkingCandidate, SearchArea, TripRequest } from "./types";
 import type { EnvironmentalLabel, Zbe } from "./zbe";
 import { fakeRoutingEngine } from "../routing/fakeRoutingEngine";
 import type { TrafficDrive, TransitDuration, TransitItinerary } from "../routing/RoutingEngine";
@@ -1620,5 +1620,205 @@ describe("recommend: Metropolitan Fare Area", () => {
     const recommendation = await recommend(fareTrip, [c], { ...datasets, zbes: [zbe] }, engine);
 
     expect(recommendation.options).toEqual([]);
+  });
+});
+
+describe("recommend: Search Areas", () => {
+  function searchArea(id: string, lat: number, lng = 2.0): SearchArea {
+    return { id, name: `Streets near ${id}`, location: { lat, lng } };
+  }
+
+  it("suggests a Search Area that beats the best Option, with 5 min to find a space on its streets", async () => {
+    const carPark = candidate("car-park", 41.41, 3);
+    const area = searchArea("area", 41.45);
+    const engine = fakeRoutingEngine({
+      ...trip,
+      driveFromOrigin: [
+        [carPark.location, min(20)],
+        [area.location, min(15)],
+      ],
+      transitToDestination: [
+        [carPark.location, { durationS: min(30), transfers: 0 }],
+        [area.location, { durationS: min(20), transfers: 1 }],
+      ],
+    });
+
+    const recommendation = await recommend(trip, [carPark], { zbes: [], searchAreas: [area] }, engine);
+
+    expect(recommendation.options.map((o) => o.candidate.id)).toEqual(["car-park"]);
+    expect(recommendation.searchAreas).toMatchObject([
+      {
+        candidate: { id: "area", name: "Streets near area", location: area.location },
+        driveS: min(15),
+        timeToFindSpaceS: min(5),
+        transitS: min(20),
+        transfers: 1,
+        doorToDoorS: min(40),
+        // Nothing is known of the streets, so there are no Parking Conditions to remark on.
+        parkingConflicts: [],
+        remarks: [],
+      },
+    ]);
+  });
+
+  it("leaves out a Search Area that doesn't beat the best Option", async () => {
+    const carPark = candidate("car-park", 41.41, 3);
+    const slower = searchArea("slower", 41.45);
+    const engine = fakeRoutingEngine({
+      ...trip,
+      driveFromOrigin: [
+        [carPark.location, min(20)],
+        [slower.location, min(20)],
+      ],
+      transitToDestination: [
+        [carPark.location, { durationS: min(30), transfers: 0 }],
+        // 20 + 5 + 29 = 54 min, against the car park's 20 + 3 + 30 = 53.
+        [slower.location, { durationS: min(29), transfers: 0 }],
+      ],
+    });
+
+    const recommendation = await recommend(trip, [carPark], { zbes: [], searchAreas: [slower] }, engine);
+
+    expect(recommendation.searchAreas).toEqual([]);
+  });
+
+  it("suggests Search Areas when no Parking Candidate makes an Option, quickest first, at most three", async () => {
+    const areas = [1, 2, 3, 4].map((n) => searchArea(`area-${n}`, 41.4 + n / 100));
+    const engine = fakeRoutingEngine({
+      ...trip,
+      driveFromOrigin: areas.map((a, i) => [a.location, min(30 - i)]),
+      transitToDestination: areas.map((a) => [a.location, { durationS: min(20), transfers: 0 }]),
+    });
+
+    const recommendation = await recommend(trip, [], { zbes: [], searchAreas: areas }, engine);
+
+    expect(recommendation.options).toEqual([]);
+    expect(recommendation.searchAreas.map((o) => o.candidate.id)).toEqual(["area-4", "area-3", "area-2"]);
+  });
+
+  it("with no Option, suggests only the Search Areas that beat the Baseline", async () => {
+    const quicker = searchArea("quicker", 41.45);
+    const slower = searchArea("slower", 41.46);
+    const engine = fakeRoutingEngine({
+      ...trip,
+      driveFromOrigin: [
+        [quicker.location, min(15)],
+        [slower.location, min(15)],
+      ],
+      transitToDestination: [
+        // The Baseline: 60 min by transit from the Origin.
+        [origin, { durationS: min(60), transfers: 1 }],
+        // 15 + 5 + 30 = 50 min, and 15 + 5 + 45 = 65.
+        [quicker.location, { durationS: min(30), transfers: 0 }],
+        [slower.location, { durationS: min(45), transfers: 0 }],
+      ],
+    });
+
+    const recommendation = await recommend(trip, [], { zbes: [], searchAreas: [quicker, slower] }, engine);
+
+    expect(recommendation.searchAreas.map((o) => o.candidate.id)).toEqual(["quicker"]);
+  });
+
+  it("leaves out a Search Area whose drive would be inside a ZBE while it bars the car", async () => {
+    // A ZBE across the drive's way, barring the car at 08:40, when it passes.
+    const zbe = squareZbe("on-the-way", { lat: 41.5, lng: 1.95, side: 0.02 });
+    const area = searchArea("through-the-zbe", 41.45);
+    const engine = fakeRoutingEngine({
+      ...trip,
+      driveFromOrigin: [[area.location, min(20)]],
+      transitToDestination: [[area.location, { durationS: min(20), transfers: 0 }]],
+      trafficDriveFromOrigin: [[area.location, trafficDrive(area.location, 20, [41.51, 1.96, 10])]],
+    });
+
+    const recommendation = await recommend(trip, [], { zbes: [zbe], searchAreas: [area] }, engine);
+
+    expect(recommendation.searchAreas).toEqual([]);
+  });
+
+  it("with a return, compares a Search Area with the best Option on the round trip", async () => {
+    const leaveDestinationAt = new Date("2026-12-01T13:00:00+01:00");
+    const roundTrip = { ...trip, return: { getBackAt: leaveDestinationAt } };
+    const carPark = candidate("car-park", 41.41, 3);
+    const area = searchArea("area", 41.45);
+    const engine = fakeRoutingEngine({
+      ...trip,
+      leaveDestinationAt,
+      // There, the Search Area is quicker: 15 + 5 + 20 = 40 min against 20 + 3 + 30 = 53.
+      driveFromOrigin: [
+        [carPark.location, min(20)],
+        [area.location, min(15)],
+      ],
+      transitToDestination: [
+        [carPark.location, { durationS: min(30), transfers: 0 }],
+        [area.location, { durationS: min(20), transfers: 0 }],
+      ],
+      // Back, it is far slower: 60 + 15 against 30 + 20, so 115 min in all against the car park's 103.
+      transitFromDestination: [
+        [carPark.location, { durationS: min(30), transfers: 0 }],
+        [area.location, { durationS: min(60), transfers: 2 }],
+      ],
+      driveToOrigin: [
+        [carPark.location, min(20)],
+        [area.location, min(15)],
+      ],
+    });
+
+    const recommendation = await recommend(roundTrip, [carPark], { zbes: [], searchAreas: [area] }, engine);
+
+    expect(recommendation.options.map((o) => o.doorToDoorS / 60)).toEqual([103]);
+    expect(recommendation.searchAreas).toEqual([]);
+  });
+
+  it("on a Trip limited to the Metropolitan Fare Area, leaves out a Search Area outside it", async () => {
+    const metropolitanFareArea = squareZbe("fare", { lat: 41.38, lng: 1.95, side: 0.12 }).perimeter;
+    const inside = searchArea("inside", 41.45);
+    const outside = searchArea("outside", 41.55, 1.95);
+    const stop: LatLng = { lat: 41.4, lng: 2.02 };
+    const ride = (from: LatLng): TransitItinerary => ({
+      departAt: new Date("2026-12-01T08:40:00+01:00"),
+      arriveAt: arriveBy,
+      transfers: 0,
+      legs: [
+        {
+          mode: "rail",
+          line: "R1",
+          headsign: null,
+          color: null,
+          agency: null,
+          stopsBetween: 2,
+          fromName: "A",
+          toName: "B",
+          from,
+          to: stop,
+          departAt: new Date("2026-12-01T08:40:00+01:00"),
+          arriveAt: arriveBy,
+          path: [from, stop],
+        },
+      ],
+    });
+    const engine = fakeRoutingEngine({
+      ...trip,
+      driveFromOrigin: [
+        [inside.location, min(15)],
+        [outside.location, min(5)],
+      ],
+      transitToDestination: [
+        [inside.location, { durationS: min(20), transfers: 0 }],
+        [outside.location, { durationS: min(20), transfers: 0 }],
+      ],
+      itinerariesToDestination: [
+        [inside.location, [ride(inside.location)]],
+        [outside.location, [ride({ lat: 41.39, lng: 2.0 })]],
+      ],
+    });
+
+    const recommendation = await recommend(
+      { ...trip, metropolitanFareOnly: true },
+      [],
+      { zbes: [], metropolitanFareArea, searchAreas: [inside, outside] },
+      engine,
+    );
+
+    expect(recommendation.searchAreas.map((o) => o.candidate.id)).toEqual(["inside"]);
   });
 });

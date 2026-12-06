@@ -38,11 +38,24 @@ export interface DiscoveredParkingCandidate {
   conditions: ParkingConditions;
 }
 
-/** The published Discovered Parking Candidates. */
+/**
+ * A stretch of streets around a transit stop outside every ZBE where street parking probably exists but no
+ * Parking Candidate is known: suggested for scouting, never ranked among the Options.
+ */
+export interface SearchArea {
+  /** "area:osm:<type>/<id>" of the stop it is built around: stable across rebuilds. */
+  id: string;
+  name: string;
+  /** The stop it is built around: the drive ends here, and the streets to search lie around it. */
+  location: LatLng;
+}
+
+/** The published Discovered Parking Candidates, and the Search Areas where none is known. */
 export interface ParkingCandidateDataset {
   /** ISO timestamp of the dataset build. */
   builtAt: string;
   candidates: DiscoveredParkingCandidate[];
+  searchAreas: SearchArea[];
 }
 
 /** The published Metropolitan Fare Area. */
@@ -204,6 +217,12 @@ export interface LeaveOutsideRestrictionRemark {
 
 export interface Recommendation {
   options: Option[];
+  /**
+   * The Search Areas worth scouting, quickest first: those quicker door to door than the best Option, or
+   * with no Option, than the Baseline. Each is evaluated as an Option is, its `candidate` standing for the
+   * streets around the area's stop, where the drive ends.
+   */
+  searchAreas: Option[];
   /** Null when driving straight to the Destination, or back, would be inside a ZBE during its Restriction Window, or can't be routed. */
   directDrive: DirectDrive | null;
   /** Null when transit can't reach the Destination from the Origin by that time, or can't bring the traveller back. */

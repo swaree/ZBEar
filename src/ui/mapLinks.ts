@@ -29,3 +29,23 @@ export function googleMapsDrivingUrl(destination: LatLng): string {
 export function wazeNavigationUrl(destination: LatLng): string {
   return `https://waze.com/ul?ll=${destination.lat},${destination.lng}&navigate=yes`;
 }
+
+/** Google Maps' satellite view, close enough in to make out the kerbs and parking bays around a place. */
+export function googleMapsSatelliteUrl(place: LatLng): string {
+  const url = new URL("https://www.google.com/maps/@");
+  url.searchParams.set("api", "1");
+  url.searchParams.set("map_action", "map");
+  url.searchParams.set("center", `${place.lat},${place.lng}`);
+  url.searchParams.set("zoom", "18");
+  url.searchParams.set("basemap", "satellite");
+  return url.toString();
+}
+
+/** Street View at the panorama nearest a place, for checking the street signs and kerb markings. */
+export function googleStreetViewUrl(place: LatLng): string {
+  const url = new URL("https://www.google.com/maps/@");
+  url.searchParams.set("api", "1");
+  url.searchParams.set("map_action", "pano");
+  url.searchParams.set("viewpoint", `${place.lat},${place.lng}`);
+  return url.toString();
+}

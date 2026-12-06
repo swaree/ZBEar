@@ -1,7 +1,8 @@
 /**
- * Dataset build, Discovered Parking Candidates part: fetches every OSM car park and transit
- * stop in Catalonia, keeps the car parks outside every published ZBE, near a stop and open to
- * the public, merges neighbours, and writes the published dataset.
+ * Dataset build, Discovered Parking Candidates and Search Areas part: fetches every OSM car park and
+ * transit stop in Catalonia, keeps the car parks outside every published ZBE, near a stop and open to
+ * the public, merges neighbours, groups the stops outside every ZBE with no candidate near them into
+ * Search Areas, and writes the published dataset.
  *
  *   npm run data:candidates   (after npm run data:zbes, whose ZBEs it reads)
  *
@@ -51,8 +52,9 @@ async function main() {
   for (const c of dataset.candidates) perKind.set(c.kind, (perKind.get(c.kind) ?? 0) + 1);
   const kinds = [...perKind].map(([kind, n]) => `${n} ${kind}`);
   console.log(
-    `${dataset.candidates.length} Discovered Parking Candidates (${kinds.join(", ")}) ` +
-      `from ${carParks} car parks and ${osm.elements.length - carParks} transit stops → ${OUTPUT.pathname}`,
+    `${dataset.candidates.length} Discovered Parking Candidates (${kinds.join(", ")}) and ` +
+      `${dataset.searchAreas.length} Search Areas from ${carParks} car parks and ` +
+      `${osm.elements.length - carParks} transit stops → ${OUTPUT.pathname}`,
   );
 }
 

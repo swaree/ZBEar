@@ -56,6 +56,8 @@ describe("Discovered Parking Candidates build", () => {
           conditions: { fee: "yes", maxStay: "4 hours" },
         },
       ],
+      // The stop has a Parking Candidate beside it.
+      searchAreas: [],
     });
   });
 
@@ -379,6 +381,76 @@ describe("Discovered Parking Candidates build", () => {
     const { dataset } = buildParkingCandidates({ osm, zbes: [zbe], builtAt });
 
     expect(dataset.candidates.map((c) => c.name)).toEqual(["Aparcament Estació de Martorell"]);
+  });
+});
+
+describe("Search Areas build", () => {
+  it("suggests the streets around a transit stop with no Parking Candidate within ~500 m as a Search Area", () => {
+    const osm = {
+      elements: [
+        busStop(1, STATION.lat, STATION.lon, "Estació"),
+        carParkWay(10, STATION.lat + 200 * M, STATION.lon, { name: "Aparcament Estació" }),
+        // ~2 km away, with the nearest car park ~1.8 km off.
+        busStop(2, STATION.lat + 2000 * M, STATION.lon, "Plaça Major"),
+      ],
+    };
+
+    const { dataset } = buildParkingCandidates({ osm, zbes: [], builtAt });
+
+    expect(dataset.searchAreas).toEqual([
+      { id: "area:osm:node/2", name: "Streets near Plaça Major", location: { lat: STATION.lat + 2000 * M, lng: STATION.lon } },
+    ]);
+  });
+
+  it("makes one Search Area of the stops within ~500 m of each other, around a station rather than a bus stop", () => {
+    const osm = {
+      elements: [
+        busStop(1, STATION.lat - 300 * M, STATION.lon, "Rambla"),
+        { type: "node", id: 50, lat: STATION.lat, lon: STATION.lon, tags: { railway: "station", name: "Sant Feliu" } },
+        busStop(2, STATION.lat + 300 * M, STATION.lon, "Estació"),
+        // ~1.5 km away from the station: an area of its own.
+        busStop(3, STATION.lat + 1500 * M, STATION.lon, "Can Calders"),
+      ],
+    };
+
+    const { dataset } = buildParkingCandidates({ osm, zbes: [], builtAt });
+
+    expect(dataset.searchAreas.map((a) => a.name)).toEqual(["Streets near Can Calders", "Streets near Sant Feliu"]);
+  });
+
+  it("names a Search Area after a nearby stop when its own stop is unnamed or a rail platform's track", () => {
+    const osm = {
+      elements: [
+        { type: "node", id: 1, lat: STATION.lat, lon: STATION.lon, tags: { railway: "platform", name: "Via 1" } },
+        busStop(2, STATION.lat + 100 * M, STATION.lon, "Plaça de la Vila"),
+        { type: "node", id: 3, lat: STATION.lat + 3000 * M, lon: STATION.lon, tags: { highway: "bus_stop" } },
+      ],
+    };
+
+    const { dataset } = buildParkingCandidates({ osm, zbes: [], builtAt });
+
+    expect(dataset.searchAreas.map((a) => [a.id, a.name])).toEqual([
+      ["area:osm:node/1", "Streets near Plaça de la Vila"],
+      ["area:osm:node/3", "Streets near a transit stop"],
+    ]);
+  });
+
+  it("leaves out stops inside a ZBE, and in a ZBE's disputed area", () => {
+    const south = STATION.lat;
+    const west = STATION.lon;
+    const side = 0.01;
+    const zbe = squareZbe("zbe", south, west, side, { disputed: { south: south + side, height: 0.002 } });
+    const osm = {
+      elements: [
+        busStop(1, south + side / 2, west + side / 2, "Inside"),
+        busStop(2, south + side + 0.001, west + side / 2, "In the disputed area"),
+        busStop(3, south - 0.002, west + side / 2, "Outside"),
+      ],
+    };
+
+    const { dataset } = buildParkingCandidates({ osm, zbes: [zbe], builtAt });
+
+    expect(dataset.searchAreas.map((a) => a.name)).toEqual(["Streets near Outside"]);
   });
 });
 

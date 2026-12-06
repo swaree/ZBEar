@@ -16,6 +16,8 @@
   --draw-drive: #334155;
   --draw-ride: #6d28d9;
   --draw-walk: #1c1f1e;
+  /* Search Areas are circled on the base map too: fixed, like the legs. */
+  --search-area: #db2777;
   color-scheme: light dark;
 }
 
@@ -328,6 +330,46 @@ a {
   color: var(--muted);
   font-size: 0.875rem;
   font-weight: 600;
+}
+
+/* Search Areas: listed apart from the Options, each card marked with the pink of its circle on the map. */
+.search-areas {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.search-areas h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.search-areas h2 .hint {
+  display: block;
+  font-weight: 400;
+}
+
+.option.search-area {
+  border-left: 4px solid var(--search-area);
+}
+
+.option.search-area.selected {
+  border-color: var(--search-area);
+  box-shadow: 0 0 0 1px var(--search-area);
+}
+
+.results.outdated .search-areas .options {
+  opacity: 0.55;
+}
+
+.legend-search-area {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  vertical-align: middle;
+  border-radius: 50%;
+  border: 1.5px solid var(--search-area);
+  background: rgb(219 39 119 / 22%);
 }
 
 .direct-drive {

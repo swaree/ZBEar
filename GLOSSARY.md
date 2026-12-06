@@ -69,7 +69,7 @@ The 36 municipalities of the ATM's rings (corones) 1 and 2, within which a trans
 _Avoid_: zone 1, AMB, fare zone
 
 **Search Area**:
-A stretch of streets around a transit stop outside every ZBE where street parking probably exists but no Parking Candidate is known. It is suggested for scouting and is never ranked; it leads to Curated Parking Candidates once the user adds some.
+A stretch of streets within a 10-minute walk of a transit stop outside every ZBE where street parking probably exists but no Parking Candidate is known. It is evaluated for a Trip as an Option is, driving to the stop, but listed apart and never ranked among the Options: it is suggested for scouting only when it beats the best Option (with none, the Baseline). It leads to Curated Parking Candidates once the user adds some.
 _Avoid_: parking area, zone, suggestion
 
 **Option**:

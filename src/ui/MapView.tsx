@@ -26,6 +26,11 @@ const CANDIDATE_SOURCE = "parking-candidates";
 const CANDIDATE_COLOR = "#0f766e";
 const DRAWN_SOURCE = "option-legs";
 const FARE_AREA_SOURCE = "metropolitan-fare-area";
+const SEARCH_AREA_SOURCE = "search-areas";
+/** Matches --search-area in styles.css, for the legend: fixed, like the other overlays. */
+const SEARCH_AREA_COLOR = "#db2777";
+/** How far from its stop a Search Area's streets reach: a 10-minute walk, at about 1.35 m/s. */
+export const SEARCH_AREA_RADIUS_M = 800;
 /** Fixed rather than themed, like the other overlays: the base map is light in both schemes. */
 const FARE_AREA_COLOR = "#1d4ed8";
 /** How far each leg is drawn to its own right when both are drawn, in pixels, so they lie side by side. */
@@ -68,6 +73,8 @@ export interface MapViewProps {
   zbes: Zbe[];
   /** The Metropolitan Fare Area, outlined while the Trip is limited to it; null otherwise. */
   fareArea: MultiPolygon | null;
+  /** The Search Areas suggested, each drawn as a circle of the streets within a 10-minute walk of its stop. */
+  searchAreas: { id: string; location: LatLng }[];
   selectedId: string | null;
   /** The map fits these points whenever this array changes identity (e.g. after planning a Trip). */
   fitTo: LatLng[] | null;
@@ -133,6 +140,13 @@ export function MapView(props: MapViewProps) {
     if (!m || !styleReady) return;
     showZbes(m, props.zbes);
   }, [props.zbes, styleReady]);
+
+  // Before the drawn Option, so that its first drawing lies above the circles.
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !styleReady) return;
+    showSearchAreas(m, props.searchAreas, props.selectedId);
+  }, [props.searchAreas, props.selectedId, styleReady]);
 
   useEffect(() => {
     const m = map.current;
@@ -354,6 +368,63 @@ function showDrawn(m: maplibregl.Map, parts: DrawnPart[]) {
     },
     beneath,
   );
+}
+
+/**
+ * Draws each Search Area as a pink circle of the streets within a 10-minute walk of its stop, above the
+ * ZBEs and beneath the drawn Option; the selected one stronger.
+ */
+function showSearchAreas(m: maplibregl.Map, areas: { id: string; location: LatLng }[], selectedId: string | null) {
+  const data: FeatureCollection = {
+    type: "FeatureCollection",
+    features: areas.map((area) => ({
+      type: "Feature",
+      properties: { selected: area.id === selectedId },
+      geometry: { type: "Polygon", coordinates: [circleAround(area.location, SEARCH_AREA_RADIUS_M)] },
+    })),
+  };
+  const source = m.getSource<maplibregl.GeoJSONSource>(SEARCH_AREA_SOURCE);
+  if (source) {
+    source.setData(data);
+    return;
+  }
+  m.addSource(SEARCH_AREA_SOURCE, { type: "geojson", data });
+  const beneath = overlaySlot(m.getStyle().layers);
+  const selected: maplibregl.ExpressionSpecification = ["get", "selected"];
+  m.addLayer(
+    {
+      id: `${SEARCH_AREA_SOURCE}-fill`,
+      type: "fill",
+      source: SEARCH_AREA_SOURCE,
+      paint: { "fill-color": SEARCH_AREA_COLOR, "fill-opacity": ["case", selected, 0.22, 0.1] },
+    },
+    beneath,
+  );
+  m.addLayer(
+    {
+      id: SEARCH_AREA_SOURCE,
+      type: "line",
+      source: SEARCH_AREA_SOURCE,
+      paint: {
+        "line-color": SEARCH_AREA_COLOR,
+        "line-width": ["case", selected, 2.5, 1.5],
+        "line-opacity": ["case", selected, 0.9, 0.6],
+      },
+    },
+    beneath,
+  );
+}
+
+/** A circle of `radiusM` around a place, as a closed GeoJSON ring of [lng, lat]: near enough flat at this size. */
+function circleAround(center: LatLng, radiusM: number, steps = 64): [number, number][] {
+  const dLat = radiusM / 111_320;
+  const dLng = dLat / Math.cos((center.lat * Math.PI) / 180);
+  const ring: [number, number][] = [];
+  for (let i = 0; i <= steps; i++) {
+    const a = (2 * Math.PI * i) / steps;
+    ring.push([center.lng + dLng * Math.cos(a), center.lat + dLat * Math.sin(a)]);
+  }
+  return ring;
 }
 
 /** Outlines the Metropolitan Fare Area, beneath the base map's labels; nothing when `area` is null. */
