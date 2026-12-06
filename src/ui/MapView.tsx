@@ -7,6 +7,7 @@ import type { LatLng, ParkingCandidate } from "../domain/types";
 import type { FeatureCollection } from "geojson";
 import type { MultiPolygon, Zbe } from "../domain/zbe";
 import type { TransitMode } from "../routing/RoutingEngine";
+import { overlaySlot } from "./mapLayers";
 
 maplibregl.setWorkerUrl(workerUrl);
 
@@ -195,7 +196,7 @@ function showZbes(m: maplibregl.Map, zbes: Zbe[]) {
   // Beneath the Parking Candidates' dots if those loaded first, else beneath the labels.
   const beneath = m.getLayer(CANDIDATE_SOURCE)
     ? CANDIDATE_SOURCE
-    : m.getStyle().layers.find((l) => l.type === "symbol")?.id;
+    : overlaySlot(m.getStyle().layers);
   m.addLayer(
     { id: "zbe-fill", type: "fill", source: ZBE_SOURCE, paint: { "fill-color": ZBE_COLOR, "fill-opacity": 0.12 } },
     beneath,
@@ -257,7 +258,7 @@ function showCandidates(m: maplibregl.Map, candidates: ParkingCandidate[]) {
         "circle-radius": ["interpolate", ["linear"], ["zoom"], 8, 1.5, 14, 4],
       },
     },
-    m.getStyle().layers.find((l) => l.type === "symbol")?.id,
+    overlaySlot(m.getStyle().layers),
   );
 }
 
@@ -295,7 +296,7 @@ function showDrawn(m: maplibregl.Map, parts: DrawnPart[]) {
     return;
   }
   m.addSource(DRAWN_SOURCE, { type: "geojson", data });
-  const beneath = m.getStyle().layers.find((l) => l.type === "symbol")?.id;
+  const beneath = overlaySlot(m.getStyle().layers);
   const styled = (style: ReturnType<typeof lineStyle>): maplibregl.FilterSpecification => ["==", ["get", "style"], style];
   const round = { "line-cap": "round", "line-join": "round" } as const;
   m.addLayer(
@@ -368,7 +369,7 @@ function showFareArea(m: maplibregl.Map, area: MultiPolygon | null) {
   }
   m.addSource(FARE_AREA_SOURCE, { type: "geojson", data });
   // A faint tint and a thin solid edge, so it can't pass for a route line (those are thick, cased or dashed).
-  const beneath = m.getStyle().layers.find((l) => l.type === "symbol")?.id;
+  const beneath = overlaySlot(m.getStyle().layers);
   m.addLayer(
     {
       id: `${FARE_AREA_SOURCE}-fill`,
