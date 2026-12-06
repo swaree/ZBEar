@@ -64,6 +64,10 @@ _Avoid_: spot, parking area, P+R (a P+R is one kind of Parking Candidate)
 The rules for leaving a car at a Parking Candidate: fee, maximum stay, resident-only status and the hours each applies. They may be unknown.
 _Avoid_: parking rules, restrictions (reserved for ZBEs)
 
+**Metropolitan Fare Area**:
+The 36 municipalities of the ATM's rings (corones) 1 and 2, within which a transit journey costs a single zone under the tarifa metropolitana. A Trip can be limited to Parking Candidates inside it, so that, with the Destination inside it too, a 1-zone ticket covers the transit.
+_Avoid_: zone 1, AMB, fare zone
+
 **Search Area**:
 A stretch of streets around a transit stop outside every ZBE where street parking probably exists but no Parking Candidate is known. It is suggested for scouting and is never ranked; it leads to Curated Parking Candidates once the user adds some.
 _Avoid_: parking area, zone, suggestion

@@ -1,4 +1,4 @@
-import type { EnvironmentalLabel } from "./zbe";
+import type { EnvironmentalLabel, MultiPolygon } from "./zbe";
 
 export interface LatLng {
   lat: number;
@@ -44,6 +44,15 @@ export interface ParkingCandidateDataset {
   candidates: DiscoveredParkingCandidate[];
 }
 
+/** The published Metropolitan Fare Area. */
+export interface MetropolitanFareAreaDataset {
+  /** ISO timestamp of the dataset build. */
+  builtAt: string;
+  /** The municipalities it is made of, by name. */
+  municipalities: string[];
+  area: MultiPolygon;
+}
+
 /** A place outside every ZBE where the car can be left for the length of a Trip. */
 export interface ParkingCandidate {
   id: string;
@@ -64,6 +73,8 @@ export interface TripRequest {
   vehicleLabel?: EnvironmentalLabel;
   /** When the traveller leaves the Destination again. Without it the Trip has no Return Leg to plan. */
   return?: TripReturn;
+  /** Consider only Parking Candidates inside the Metropolitan Fare Area, so a 1-zone ticket covers the transit. */
+  metropolitanFareOnly?: boolean;
 }
 
 /**

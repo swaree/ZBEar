@@ -5,7 +5,7 @@ import * as maplibregl from "maplibre-gl";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import type { LatLng, ParkingCandidate } from "../domain/types";
 import type { FeatureCollection } from "geojson";
-import type { Zbe } from "../domain/zbe";
+import type { MultiPolygon, Zbe } from "../domain/zbe";
 import type { TransitMode } from "../routing/RoutingEngine";
 
 maplibregl.setWorkerUrl(workerUrl);
@@ -24,6 +24,9 @@ const CANDIDATE_SOURCE = "parking-candidates";
 /** Matches the light-scheme --candidate in styles.css: the base map is light in both schemes. */
 const CANDIDATE_COLOR = "#0f766e";
 const DRAWN_SOURCE = "option-legs";
+const FARE_AREA_SOURCE = "metropolitan-fare-area";
+/** Fixed rather than themed, like the other overlays: the base map is light in both schemes. */
+const FARE_AREA_COLOR = "#1d4ed8";
 /** How far each leg is drawn to its own right when both are drawn, in pixels, so they lie side by side. */
 const BOTH_LEGS_OFFSET_PX = 4;
 /** Matches --draw-drive, --draw-ride and --draw-walk in styles.css, for the legend. */
@@ -62,6 +65,8 @@ export interface MapViewProps {
   /** The Options' Parking Candidates, drawn as markers. */
   optionCandidates: ParkingCandidate[];
   zbes: Zbe[];
+  /** The Metropolitan Fare Area, outlined while the Trip is limited to it; null otherwise. */
+  fareArea: MultiPolygon | null;
   selectedId: string | null;
   /** The map fits these points whenever this array changes identity (e.g. after planning a Trip). */
   fitTo: LatLng[] | null;
@@ -133,6 +138,12 @@ export function MapView(props: MapViewProps) {
     if (!m || !styleReady) return;
     showDrawn(m, props.drawn);
   }, [props.drawn, styleReady]);
+
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !styleReady) return;
+    showFareArea(m, props.fareArea);
+  }, [props.fareArea, styleReady]);
 
   // Effects depend on the coordinates, not the LatLng object, so re-renders with an equal point do nothing.
   useEffect(() => {
@@ -339,6 +350,40 @@ function showDrawn(m: maplibregl.Map, parts: DrawnPart[]) {
         "line-dasharray": [0, 2],
         "line-offset": ["get", "offset"],
       },
+    },
+    beneath,
+  );
+}
+
+/** Outlines the Metropolitan Fare Area, beneath the base map's labels; nothing when `area` is null. */
+function showFareArea(m: maplibregl.Map, area: MultiPolygon | null) {
+  const data: FeatureCollection = {
+    type: "FeatureCollection",
+    features: area ? [{ type: "Feature", properties: {}, geometry: area }] : [],
+  };
+  const source = m.getSource<maplibregl.GeoJSONSource>(FARE_AREA_SOURCE);
+  if (source) {
+    source.setData(data);
+    return;
+  }
+  m.addSource(FARE_AREA_SOURCE, { type: "geojson", data });
+  // A faint tint and a thin solid edge, so it can't pass for a route line (those are thick, cased or dashed).
+  const beneath = m.getStyle().layers.find((l) => l.type === "symbol")?.id;
+  m.addLayer(
+    {
+      id: `${FARE_AREA_SOURCE}-fill`,
+      type: "fill",
+      source: FARE_AREA_SOURCE,
+      paint: { "fill-color": FARE_AREA_COLOR, "fill-opacity": 0.05 },
+    },
+    beneath,
+  );
+  m.addLayer(
+    {
+      id: FARE_AREA_SOURCE,
+      type: "line",
+      source: FARE_AREA_SOURCE,
+      paint: { "line-color": FARE_AREA_COLOR, "line-width": 1.5, "line-opacity": 0.6 },
     },
     beneath,
   );

@@ -69,6 +69,11 @@ function areasOf(zbe: Zbe): [number, number][][][] {
   return [...zbe.perimeter.coordinates, ...(zbe.disputedAreas?.coordinates ?? [])];
 }
 
+/** Whether a point lies inside a MultiPolygon (on the boundary counts as either). */
+export function isInsideArea(point: LatLng, area: MultiPolygon): boolean {
+  return area.coordinates.some((polygon) => isInsidePolygon(point.lng, point.lat, polygon));
+}
+
 /** Even-odd ray casting in plain lng/lat, which is accurate enough at the scale of a city. */
 export function isInsidePolygon(x: number, y: number, rings: [number, number][][]): boolean {
   let inside = false;

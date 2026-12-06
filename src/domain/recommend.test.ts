@@ -170,6 +170,26 @@ describe("recommend", () => {
     expect(recommendation.options.map((o) => o.candidate.id)).toEqual(["outside"]);
   });
 
+  it("offers only Parking Candidates inside the Metropolitan Fare Area when the Trip asks for it", async () => {
+    // The area: a square around the first two candidates.
+    const metropolitanFareArea = squareZbe("fare", { lat: 41.4, lng: 1.99, side: 0.03 }).perimeter;
+    const inside = candidate("inside", 41.41, 3);
+    const alsoInside = candidate("also-inside", 41.42, 3);
+    const outside = candidate("outside", 41.45, 3);
+    const all = [inside, alsoInside, outside];
+    const engine = fakeRoutingEngine({
+      ...trip,
+      driveFromOrigin: all.map((c) => [c.location, min(10)]),
+      transitToDestination: all.map((c) => [c.location, { durationS: min(20), transfers: 0 }]),
+    });
+
+    const limited = await recommend({ ...trip, metropolitanFareOnly: true }, all, { zbes: [], metropolitanFareArea }, engine);
+    const unlimited = await recommend(trip, all, { zbes: [], metropolitanFareArea }, engine);
+
+    expect(limited.options.map((o) => o.candidate.id).sort()).toEqual(["also-inside", "inside"]);
+    expect(unlimited.options).toHaveLength(3);
+  });
+
   it("treats a ZBE's disputed areas as inside it", async () => {
     const zbe: Zbe = {
       ...squareZbe("one", { lat: 41.4, lng: 2.0, side: 0.02 }),

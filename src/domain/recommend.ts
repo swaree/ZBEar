@@ -2,11 +2,21 @@ import type { RoutingEngine, TrafficDrive, TransitDuration } from "../routing/Ro
 import { distanceM } from "./geo";
 import { DEFAULT_TIME_TO_FIND_SPACE_S, judgeParking } from "./parking";
 import type { Baseline, DirectDrive, Option, OptionReturnLeg, ParkingCandidate, Recommendation, Remark, TripRequest } from "./types";
-import { isDriveIllegal, isInsideAnyZbe, nextRestriction, zbesDrivenThrough, type Zbe } from "./zbe";
+import {
+  isDriveIllegal,
+  isInsideAnyZbe,
+  isInsideArea,
+  nextRestriction,
+  zbesDrivenThrough,
+  type MultiPolygon,
+  type Zbe,
+} from "./zbe";
 
 /** The published datasets the Recommendation reads. */
 export interface Datasets {
   zbes: Zbe[];
+  /** Needed only by a Trip limited to the Metropolitan Fare Area. */
+  metropolitanFareArea?: MultiPolygon;
 }
 
 const MAX_OPTIONS = 5;
@@ -46,13 +56,20 @@ export async function recommend(
 ): Promise<Recommendation> {
   const { maxDetourRatio, maxRoutedCandidates, trafficPassSize } = { ...DEFAULT_SETTINGS, ...settings };
   const directDistanceM = Math.max(distanceM(trip.origin, trip.destination), 1);
+  const fareArea = trip.metropolitanFareOnly ? datasets.metropolitanFareArea : undefined;
+  if (trip.metropolitanFareOnly && !fareArea) throw new Error("the Metropolitan Fare Area isn't loaded");
   const candidates = allCandidates
     .map((candidate) => ({
       candidate,
       detour: (distanceM(trip.origin, candidate.location) + distanceM(candidate.location, trip.destination)) / directDistanceM,
     }))
     // Parking Candidates should already be outside every ZBE; this is the safety net for Curated ones.
-    .filter(({ candidate, detour }) => detour <= maxDetourRatio && !isInsideAnyZbe(candidate.location, datasets.zbes))
+    .filter(
+      ({ candidate, detour }) =>
+        detour <= maxDetourRatio &&
+        !isInsideAnyZbe(candidate.location, datasets.zbes) &&
+        (!fareArea || isInsideArea(candidate.location, fareArea)),
+    )
     .sort((a, b) => a.detour - b.detour)
     .slice(0, maxRoutedCandidates)
     .map(({ candidate }): RoutedCandidate => ({

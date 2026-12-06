@@ -11,7 +11,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "data:zbes": "vite-node scripts/build-zbes.ts",
-    "data:candidates": "vite-node scripts/build-parking-candidates.ts"
+    "data:candidates": "vite-node scripts/build-parking-candidates.ts",
+    "data:fare-area": "vite-node scripts/build-metropolitan-fare-area.ts"
   },
   "dependencies": {
     "maplibre-gl": "^6.19.0",

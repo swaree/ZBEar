@@ -1,6 +1,6 @@
 import { difference, union, type Polygon, type Position } from "./geometry";
 
-/** An Overpass API JSON response to a `boundary=low_emission_zone` query with `out geom`. */
+/** An Overpass API JSON response to a boundary query with `out geom`. */
 export interface OverpassResponse {
   elements: OverpassElement[];
 }
@@ -35,7 +35,30 @@ export interface OsmZbe {
  * the extract uses it; a ZBE whose ways don't join into closed rings is left out, with a problem.
  */
 export function parseOsmZbes(response: OverpassResponse): { zbes: OsmZbe[]; problems: string[] } {
-  const zbes: OsmZbe[] = [];
+  const { areas, problems } = parseOsmAreas(response);
+  const zbes = areas.map(({ id, tags, polygons }) => ({
+    id,
+    name: tags.short_name ?? tags.name ?? id,
+    startDate: tags.start_date ?? tags.opening_date,
+    perimeter: polygons,
+  }));
+  return { zbes, problems };
+}
+
+/** An area mapped in OSM as a closed way or a boundary relation, with its tags. */
+export interface OsmArea {
+  /** "osm:relation/<id>" or "osm:way/<id>". */
+  id: string;
+  tags: Record<string, string>;
+  polygons: Polygon[];
+}
+
+/**
+ * The areas of an Overpass `out geom` extract. A way counts as an area of its own only when no relation
+ * in the extract uses it; an area whose ways don't join into closed rings is left out, with a problem.
+ */
+export function parseOsmAreas(response: OverpassResponse): { areas: OsmArea[]; problems: string[] } {
+  const areas: OsmArea[] = [];
   const problems: string[] = [];
   const relations = response.elements.filter((e) => e.type === "relation");
   const memberWays = new Set(relations.flatMap((r) => (r.members ?? []).filter((m) => m.type === "way").map((m) => m.ref)));
@@ -55,16 +78,10 @@ export function parseOsmZbes(response: OverpassResponse): { zbes: OsmZbe[]; prob
       problems.push(`${id}: its ways don't join into closed rings; left out`);
       continue;
     }
-    const tags = element.tags ?? {};
     const polygons = (rings: Position[][]) => union(...rings.map((ring) => [[ring]]));
-    zbes.push({
-      id,
-      name: tags.short_name ?? tags.name ?? id,
-      startDate: tags.start_date ?? tags.opening_date,
-      perimeter: difference(polygons(outer), polygons(inner)),
-    });
+    areas.push({ id, tags: element.tags ?? {}, polygons: difference(polygons(outer), polygons(inner)) });
   }
-  return { zbes, problems };
+  return { areas, problems };
 }
 
 const toPositions = (nodes: OverpassNode[]): Position[] => nodes.map((n) => [n.lon, n.lat]);

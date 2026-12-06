@@ -15,9 +15,10 @@ import type {
   TripRequest,
   TripReturn,
 } from "../domain/types";
-import { ENVIRONMENTAL_LABELS, type EnvironmentalLabel, type Zbe } from "../domain/zbe";
+import { ENVIRONMENTAL_LABELS, isInsideArea, type EnvironmentalLabel, type MultiPolygon, type Zbe } from "../domain/zbe";
 import { loadDiscoveredParkingCandidates } from "../data/parkingCandidates";
 import { loadZbeDataset } from "../data/zbeDataset";
+import { loadMetropolitanFareArea } from "../data/metropolitanFareArea";
 import { mapboxEngine } from "../routing/mapbox";
 import type { RideMode, RoutingEngine, TransitItinerary } from "../routing/RoutingEngine";
 import { transitousEngine } from "../routing/transitous";
@@ -55,6 +56,8 @@ type DetailsState = OptionDetails | { error: string } | undefined;
 
 /** Until the personal store (#14) holds vehicle settings, the label is remembered on this device only. */
 const LABEL_STORAGE_KEY = "zbear:vehicle-label";
+/** Remembered on this device, like the label. */
+const FARE_STORAGE_KEY = "zbear:metropolitan-fare-only";
 
 export function App() {
   const engine = useMemo<RoutingEngine>(
@@ -62,6 +65,7 @@ export function App() {
     [],
   );
   const [vehicleLabel, setVehicleLabel] = useState<EnvironmentalLabel>(loadVehicleLabel);
+  const [metropolitanFareOnly, setMetropolitanFareOnly] = useState(loadMetropolitanFareOnly);
   const [originText, setOriginText] = useState("");
   const [destinationText, setDestinationText] = useState("");
   const [arriveByText, setArriveByText] = useState(defaultArriveBy);
@@ -81,6 +85,8 @@ export function App() {
   const [zbeError, setZbeError] = useState<string | null>(null);
   const [candidates, setCandidates] = useState<ParkingCandidate[] | null>(null);
   const [candidateError, setCandidateError] = useState<string | null>(null);
+  const [fareArea, setFareArea] = useState<MultiPolygon | null>(null);
+  const [fareAreaError, setFareAreaError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -92,6 +98,10 @@ export function App() {
     loadDiscoveredParkingCandidates().then(
       (loaded) => !cancelled && setCandidates(loaded),
       (err: unknown) => !cancelled && setCandidateError(message(err)),
+    );
+    loadMetropolitanFareArea().then(
+      (dataset) => !cancelled && setFareArea(dataset.area),
+      (err: unknown) => !cancelled && setFareAreaError(message(err)),
     );
     return () => {
       cancelled = true;
@@ -150,11 +160,16 @@ export function App() {
     (!samePoint(planned.trip.origin, origin) ||
       !samePoint(planned.trip.destination, destination) ||
       planned.trip.vehicleLabel !== vehicleLabel ||
+      !!planned.trip.metropolitanFareOnly !== metropolitanFareOnly ||
       returnKey(planned.trip) !== returnKey({ arriveBy, return: tripReturn }));
   const returnStart =
     arriveBy && tripReturn !== "invalid" ? returnStartsAt({ arriveBy, return: tripReturn ?? undefined }) : null;
   const latest = returnStart ?? arriveBy;
   const beyondHorizon = latest != null && latest.getTime() - Date.now() > TIMETABLE_HORIZON_DAYS * 86_400_000;
+  // Limiting the parking to the Metropolitan Fare Area needs the area; without it, no Trip can ask for that.
+  const fareAreaMissing = metropolitanFareOnly && !fareArea;
+  const destinationOutsideFareArea =
+    metropolitanFareOnly && fareArea != null && destination != null && !isInsideArea(destination, fareArea);
 
   function onMapTap(point: LatLng) {
     if (tapTarget === "origin") {
@@ -163,6 +178,15 @@ export function App() {
       if (!destination) setTapTarget("destination");
     } else {
       setDestinationText(formatLatLng(point));
+    }
+  }
+
+  function onMetropolitanFareOnlyChange(only: boolean) {
+    setMetropolitanFareOnly(only);
+    try {
+      localStorage.setItem(FARE_STORAGE_KEY, only ? "1" : "0");
+    } catch {
+      // Storage blocked: the setting still applies until the page is reloaded.
     }
   }
 
@@ -182,7 +206,7 @@ export function App() {
     setError(null);
     try {
       const offered = excluding.size > 0 ? candidates.filter((c) => !excluding.has(c.id)) : candidates;
-      const recommendation = await recommend(trip, offered, { zbes }, engine);
+      const recommendation = await recommend(trip, offered, { zbes, metropolitanFareArea: fareArea ?? undefined }, engine);
       const fitTo = [trip.origin, trip.destination, ...recommendation.options.map((o) => o.candidate.location)];
       setDetails(new Map());
       setPlanned({ trip, recommendation, fitTo });
@@ -198,7 +222,10 @@ export function App() {
     e.preventDefault();
     if (!origin || !destination || !arriveBy || tripReturn === "invalid") return;
     setDiscarded(new Set());
-    await plan({ origin, destination, arriveBy, vehicleLabel, return: tripReturn ?? undefined }, new Set());
+    await plan(
+      { origin, destination, arriveBy, vehicleLabel, return: tripReturn ?? undefined, metropolitanFareOnly },
+      new Set(),
+    );
   }
 
   /** Hides an Option; once every Option shown is discarded, plans the Trip again without them all. */
@@ -302,6 +329,29 @@ export function App() {
               ))}
             </select>
           </label>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={metropolitanFareOnly}
+              onChange={(e) => onMetropolitanFareOnlyChange(e.target.checked)}
+            />
+            <span>
+              Only parking in the Metropolitan Fare Area{" "}
+              <span className="hint">
+                the 36 municipalities of rings 1 and 2, so a 1-zone ticket covers the transit
+              </span>
+            </span>
+          </label>
+          {destinationOutsideFareArea && (
+            <p className="notice">
+              The Destination is outside the Metropolitan Fare Area, so a 1-zone ticket won't cover the transit there.
+            </p>
+          )}
+          {metropolitanFareOnly && fareAreaError && (
+            <p className="error">
+              Could not load the Metropolitan Fare Area ({fareAreaError}): untick it to plan a Trip.
+            </p>
+          )}
           {beyondHorizon && (
             <p className="notice">
               More than {TIMETABLE_HORIZON_DAYS} days ahead: some operators (notably Rodalies) may not have published
@@ -314,9 +364,11 @@ export function App() {
           )}
           <button
             type="submit"
-            disabled={!origin || !destination || !arriveBy || tripReturn === "invalid" || !zbes || !candidates || busy}
+            disabled={
+              !origin || !destination || !arriveBy || tripReturn === "invalid" || !zbes || !candidates || fareAreaMissing || busy
+            }
           >
-            {busy ? "Planning…" : zbes && candidates ? "Find parking" : "Loading map data…"}
+            {busy ? "Planning…" : zbes && candidates && !fareAreaMissing ? "Find parking" : "Loading map data…"}
           </button>
         </form>
 
@@ -407,6 +459,7 @@ export function App() {
             candidates={candidates ?? NO_CANDIDATES}
             optionCandidates={optionCandidates}
             zbes={zbes ?? NO_ZBES}
+            fareArea={metropolitanFareOnly ? fareArea : null}
             selectedId={selected}
             fitTo={planned?.fitTo ?? null}
             drawn={drawnParts}
@@ -753,6 +806,14 @@ function TimeSaved({ seconds }: { seconds: number }) {
   ) : (
     <div className="time-saved slower">{formatDuration(-seconds)} slower than transit only</div>
   );
+}
+
+function loadMetropolitanFareOnly(): boolean {
+  try {
+    return localStorage.getItem(FARE_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
 }
 
 function loadVehicleLabel(): EnvironmentalLabel {
