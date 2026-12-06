@@ -56,8 +56,6 @@ type DetailsState = OptionDetails | { error: string } | undefined;
 
 /** Until the personal store (#14) holds vehicle settings, the label is remembered on this device only. */
 const LABEL_STORAGE_KEY = "zbear:vehicle-label";
-/** Remembered on this device, like the label. */
-const FARE_STORAGE_KEY = "zbear:metropolitan-fare-only";
 
 export function App() {
   const engine = useMemo<RoutingEngine>(
@@ -65,7 +63,8 @@ export function App() {
     [],
   );
   const [vehicleLabel, setVehicleLabel] = useState<EnvironmentalLabel>(loadVehicleLabel);
-  const [metropolitanFareOnly, setMetropolitanFareOnly] = useState(loadMetropolitanFareOnly);
+  // Off whenever the app opens: it narrows the parking a lot, so it is chosen afresh each time.
+  const [metropolitanFareOnly, setMetropolitanFareOnly] = useState(false);
   const [originText, setOriginText] = useState("");
   const [destinationText, setDestinationText] = useState("");
   const [arriveByText, setArriveByText] = useState(defaultArriveBy);
@@ -178,15 +177,6 @@ export function App() {
       if (!destination) setTapTarget("destination");
     } else {
       setDestinationText(formatLatLng(point));
-    }
-  }
-
-  function onMetropolitanFareOnlyChange(only: boolean) {
-    setMetropolitanFareOnly(only);
-    try {
-      localStorage.setItem(FARE_STORAGE_KEY, only ? "1" : "0");
-    } catch {
-      // Storage blocked: the setting still applies until the page is reloaded.
     }
   }
 
@@ -333,7 +323,7 @@ export function App() {
             <input
               type="checkbox"
               checked={metropolitanFareOnly}
-              onChange={(e) => onMetropolitanFareOnlyChange(e.target.checked)}
+              onChange={(e) => setMetropolitanFareOnly(e.target.checked)}
             />
             <span>
               Only parking in the Metropolitan Fare Area{" "}
@@ -806,14 +796,6 @@ function TimeSaved({ seconds }: { seconds: number }) {
   ) : (
     <div className="time-saved slower">{formatDuration(-seconds)} slower than transit only</div>
   );
-}
-
-function loadMetropolitanFareOnly(): boolean {
-  try {
-    return localStorage.getItem(FARE_STORAGE_KEY) === "1";
-  } catch {
-    return false;
-  }
 }
 
 function loadVehicleLabel(): EnvironmentalLabel {
